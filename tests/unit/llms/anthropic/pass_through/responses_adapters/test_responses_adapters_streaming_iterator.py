@@ -7,7 +7,10 @@ import asyncio
 import json
 import os
 import sys
+from collections.abc import Mapping, Sequence
+from itertools import chain
 from types import SimpleNamespace
+from typing import Final
 
 import pytest
 
@@ -622,3 +625,179 @@ class TestUpstreamFailureEndsStreamWithErrorEvent:
         chunks = _collect(iter(()))
         assert [chunk["type"] for chunk in chunks] == ["message_start", "error"]
         assert chunks[1]["error"] == {"type": "api_error", "message": INCOMPLETE_STREAM_ERROR_MESSAGE}
+
+
+_CITY_ARGUMENTS: Final = ('{"city": "Paris"}', '{"city": "London"}', '{"city": "Tokyo"}')
+
+
+def _tool_call_events(
+    index: int,
+    arguments: str,
+    *,
+    deltas: bool,
+    done: bool,
+    name: str = "get_weather",
+) -> tuple[dict[str, object], ...]:
+    item_id: Final = f"fc_{index}"
+    half: Final = len(arguments) // 2
+    added: Final[dict[str, object]] = {
+        "type": "response.output_item.added",
+        "item": {"type": "function_call", "id": item_id, "call_id": f"call_{index}", "name": name, "arguments": ""},
+    }
+    argument_deltas: Final = tuple(
+        {"type": "response.function_call_arguments.delta", "item_id": item_id, "delta": part}
+        for part in ((arguments[:half], arguments[half:]) if deltas else ())
+    )
+    done_events: Final = (
+        ({"type": "response.function_call_arguments.done", "item_id": item_id, "arguments": arguments},) if done else ()
+    )
+    item_done: Final[dict[str, object]] = {
+        "type": "response.output_item.done",
+        "item": {"type": "function_call", "id": item_id, "call_id": f"call_{index}", "arguments": arguments},
+    }
+    return (added, *argument_deltas, *done_events, item_done)
+
+
+def _partial_json(chunk: Mapping[str, object]) -> str:
+    delta: Final = chunk.get("delta")
+    if isinstance(delta, dict) and delta.get("type") == "input_json_delta":
+        partial: Final = delta.get("partial_json")
+        return partial if isinstance(partial, str) else ""
+    return ""
+
+
+def _tool_inputs_by_block(chunks: Sequence[Mapping[str, object]]) -> dict[object, str]:
+    started: Final = tuple(chunk.get("index") for chunk in chunks if chunk["type"] == "content_block_start")
+    return {
+        index: "".join(_partial_json(chunk) for chunk in chunks if chunk.get("index") == index)
+        for index in started
+    }
+
+
+@pytest.mark.parametrize(
+    "deltas_and_done_per_call",
+    [
+        pytest.param(((False, True),) * 3, id="arguments-only-on-done"),
+        pytest.param(((True, True),) * 3, id="deltas-and-done-not-repeated"),
+        pytest.param(((True, True), (False, True), (True, False)), id="mixed-delta-and-done-only"),
+    ],
+)
+def test_parallel_tool_use_blocks_each_carry_their_arguments_once(
+    deltas_and_done_per_call: tuple[tuple[bool, bool], ...],
+):
+    events: Final = tuple(
+        chain.from_iterable(
+            _tool_call_events(i, arguments, deltas=deltas, done=done)
+            for i, (arguments, (deltas, done)) in enumerate(zip(_CITY_ARGUMENTS, deltas_and_done_per_call))
+        )
+    )
+
+    assert _tool_inputs_by_block(_process_all(list(events))) == dict(enumerate(_CITY_ARGUMENTS))
+
+
+def test_done_only_tool_call_streams_its_arguments_before_its_block_stops():
+    chunks: Final = _process_all(list(_tool_call_events(0, _CITY_ARGUMENTS[0], deltas=False, done=True)))
+
+    assert [(chunk["type"], chunk["index"]) for chunk in chunks] == [
+        ("content_block_start", 0),
+        ("content_block_delta", 0),
+        ("content_block_stop", 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "required"),
+    [
+        pytest.param("task_get", '{"id": "T-123"}', "id", id="task-get-id"),
+        pytest.param("Bash", '{"command": "pwd"}', "command", id="bash-command"),
+        pytest.param("Write", '{"content": "body"}', "content", id="write-content"),
+    ],
+)
+def test_done_only_required_argument_is_present(name: str, arguments: str, required: str):
+    chunks: Final = _process_all(list(_tool_call_events(0, arguments, deltas=False, done=True, name=name)))
+
+    inputs: Final = _tool_inputs_by_block(chunks)
+    assert inputs == {0: arguments}
+    assert required in json.loads(inputs[0])
+
+
+def test_interleaved_item_ids_route_each_done_to_its_own_block():
+    added: Final = tuple(
+        _tool_call_events(i, arguments, deltas=False, done=False)[0]
+        for i, arguments in enumerate(_CITY_ARGUMENTS)
+    )
+    done: Final = (
+        {"type": "response.function_call_arguments.done", "item_id": "fc_1", "arguments": _CITY_ARGUMENTS[1]},
+        {"type": "response.function_call_arguments.done", "item_id": "fc_0", "arguments": _CITY_ARGUMENTS[0]},
+        {"type": "response.function_call_arguments.done", "item_id": "fc_2", "arguments": _CITY_ARGUMENTS[2]},
+    )
+
+    assert _tool_inputs_by_block(_process_all([*added, *done])) == dict(enumerate(_CITY_ARGUMENTS))
+
+
+def _output_index_only_call(index: int, arguments: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {
+            "type": "response.output_item.added",
+            "output_index": index,
+            "item": {"type": "function_call", "call_id": f"call_{index}", "name": "task_get", "arguments": ""},
+        },
+        {"type": "response.function_call_arguments.done", "output_index": index, "arguments": arguments},
+    )
+
+
+def test_output_index_routes_when_item_id_is_absent():
+    events: Final = tuple(
+        chain.from_iterable(_output_index_only_call(i, arguments) for i, arguments in enumerate(_CITY_ARGUMENTS))
+    )
+
+    assert _tool_inputs_by_block(_process_all(list(events))) == dict(enumerate(_CITY_ARGUMENTS))
+
+
+def test_done_without_an_open_block_emits_no_delta():
+    chunks: Final = _process_all(
+        [{"type": "response.function_call_arguments.done", "item_id": "fc_missing", "arguments": '{"id": "T"}'}]
+    )
+
+    assert chunks == []
+
+
+def test_done_for_a_text_block_does_not_emit_input_json_delta():
+    chunks: Final = _process_all(
+        [
+            {"type": "response.output_item.added", "item": {"type": "message", "id": "msg_1"}},
+            {"type": "response.function_call_arguments.done", "item_id": "fc_missing", "arguments": '{"id": "T"}'},
+        ]
+    )
+
+    assert [chunk for chunk in chunks if chunk["type"] == "content_block_delta"] == []
+
+
+def test_empty_done_arguments_emit_no_delta():
+    chunks: Final = _process_all(list(_tool_call_events(0, "", deltas=False, done=True)))
+
+    assert [chunk for chunk in chunks if chunk["type"] == "content_block_delta"] == []
+
+
+def test_three_parallel_task_get_done_only_keep_each_id():
+    arguments: Final = ('{"id": "T-1"}', '{"id": "T-2"}', '{"id": "T-3"}')
+    events: Final = tuple(
+        chain.from_iterable(
+            _tool_call_events(i, value, deltas=False, done=True, name="task_get")
+            for i, value in enumerate(arguments)
+        )
+    )
+
+    inputs: Final = _tool_inputs_by_block(_process_all(list(events)))
+    assert inputs == dict(enumerate(arguments))
+    assert [json.loads(inputs[i])["id"] for i in range(3)] == ["T-1", "T-2", "T-3"]
+
+
+def test_done_after_block_stop_does_not_emit_delta():
+    events: Final = list(_tool_call_events(0, _CITY_ARGUMENTS[0], deltas=False, done=False))
+    events.append(
+        {"type": "response.function_call_arguments.done", "item_id": "fc_0", "arguments": _CITY_ARGUMENTS[0]}
+    )
+
+    chunks: Final = _process_all(events)
+    assert [chunk["type"] for chunk in chunks] == ["content_block_start", "content_block_stop"]
