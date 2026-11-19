@@ -5,13 +5,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DailyActivityAggregatedResponse } from "@/components/UsagePage/dailyActivityApi";
 import { EMPTY_DAILY_ACTIVITY_METADATA } from "@/components/UsagePage/dailyActivityApi";
 import { all_admin_roles } from "@/utils/roles";
+import { LiteAdminFrame } from "@/components/liteadmin/LiteAdmin";
 import HomePage from "./HomePage";
+vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
 const auth = vi.hoisted(() => ({
   accessToken: "sk-test",
   userRole: "",
   userId: "u1",
   isViewOnly: false,
+  isAuthorized: true,
+  isLoading: false,
+  premiumUser: true,
+  token: "test-token",
 }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => auth }));
 
@@ -44,6 +50,15 @@ const requestUrl = (input: RequestInfo | URL): string => {
 };
 
 const fakeFetch = (input: RequestInfo | URL) => {
+  if (requestUrl(input).endsWith("/models")) {
+    return Promise.resolve(Response.json({ data: [{ id: "claude-sonnet-5-5" }] }));
+  }
+  if (requestUrl(input).includes("/model_group/info")) {
+    return Promise.resolve(Response.json({ data: [{ model_group: "claude-sonnet-5-5", mode: "chat" }] }));
+  }
+  if (requestUrl(input).endsWith("/sso/get/ui_settings")) {
+    return Promise.resolve(Response.json({ PROXY_BASE_URL: "http://proxy.test" }));
+  }
   return Promise.resolve(
     new Response(JSON.stringify(blogPosts), { status: 200, headers: { "Content-Type": "application/json" } }),
   );
@@ -128,6 +143,19 @@ describe("HomePage", () => {
     auth.isViewOnly = true;
     renderHome();
     expect(screen.queryByRole("link", { name: /create new virtual key/i })).not.toBeInTheDocument();
+  });
+
+  it("keeps Home focused on usage without an embedded Aria composer", async () => {
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <LiteAdminFrame>
+          <HomePage />
+        </LiteAdminFrame>
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByRole("region", { name: "Ask Aria Agent" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send message" })).not.toBeInTheDocument();
+    expect(await screen.findByText("$501.74")).toBeInTheDocument();
   });
 
   it("shows an error with a retry instead of zero totals when the usage request fails", async () => {
