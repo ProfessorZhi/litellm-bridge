@@ -8447,3 +8447,28 @@ def test_spend_log_metadata_retention_drops_accounting_inputs_it_was_not_told_to
     parsed: Final = json.loads(str(stored["metadata"]))
     assert "user_api_key_alias" not in parsed
     assert parsed == {"usage_object": metadata["usage_object"], "status": metadata["status"]}
+
+
+def test_get_spend_logs_metadata_strips_usage_attribution_while_keeping_cache_details():
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _get_spend_logs_metadata
+
+    usage_payload = {
+        "prompt_tokens": 1200,
+        "completion_tokens": 80,
+        "total_tokens": 1280,
+        "cost": 0.012,
+        "prompt_tokens_details": {"cached_tokens": 900},
+        "completion_tokens_details": {"reasoning_tokens": 20},
+        "attribution": {"items": [{"k": "big"}], "request_fields": [{"f": "huge"}]},
+    }
+    metadata = _get_spend_logs_metadata(
+        metadata={},
+        usage_object=dict(usage_payload),
+    )
+    cleaned = metadata["usage_object"]
+    assert isinstance(cleaned, dict)
+    assert "attribution" not in cleaned
+    assert cleaned["prompt_tokens_details"] == {"cached_tokens": 900}
+    assert cleaned["completion_tokens_details"] == {"reasoning_tokens": 20}
+    assert cleaned["total_tokens"] == 1280
+    assert cleaned["cost"] == 0.012

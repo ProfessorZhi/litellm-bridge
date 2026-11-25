@@ -227,6 +227,15 @@ def _stored_user_email(metadata: Mapping[str, object]) -> str | None:
     return email if isinstance(email, str) and email.strip() else None
 
 
+def _sanitize_usage_for_spend_logs(usage: Mapping[str, object] | None) -> dict[str, object] | None:
+    """Strip bloated per-item attribution from spend-log usage while keeping cache/token counters."""
+    if not isinstance(usage, Mapping):
+        return None
+    if "attribution" not in usage:
+        return dict(usage)
+    return {key: value for key, value in usage.items() if key != "attribution"}
+
+
 def _get_spend_logs_metadata(
     metadata: dict | None,
     applied_guardrails: list[str] | None = None,
@@ -349,7 +358,10 @@ def _get_spend_logs_metadata(
     clean_metadata["guardrail_information"] = _sanitize_guardrail_information_for_spend_logs(
         guardrail_information, metadata=_SPEND_LOGS_PRIVACY_METADATA_ADAPTER.validate_python(metadata)
     )
-    clean_metadata["usage_object"] = usage_object
+    clean_metadata["additional_usage_values"] = _sanitize_usage_for_spend_logs(
+        clean_metadata.get("additional_usage_values")
+    )
+    clean_metadata["usage_object"] = _sanitize_usage_for_spend_logs(usage_object)
     clean_metadata["model_map_information"] = model_map_information
     clean_metadata["cold_storage_object_key"] = cold_storage_object_key
     clean_metadata["litellm_overhead_time_ms"] = litellm_overhead_time_ms
@@ -901,7 +913,7 @@ def get_logging_payload(
         ),
     )
 
-    special_usage_fields: Final = ["completion_tokens", "prompt_tokens", "total_tokens"]
+    special_usage_fields: Final = ["completion_tokens", "prompt_tokens", "total_tokens", "attribution"]
     additional_usage_values = {}
     for k, v in usage.items():
         if k not in special_usage_fields:
