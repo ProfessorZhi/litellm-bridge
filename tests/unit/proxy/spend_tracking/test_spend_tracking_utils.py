@@ -8472,3 +8472,38 @@ def test_get_spend_logs_metadata_strips_usage_attribution_while_keeping_cache_de
     assert cleaned["completion_tokens_details"] == {"reasoning_tokens": 20}
     assert cleaned["total_tokens"] == 1280
     assert cleaned["cost"] == 0.012
+
+
+
+def test_get_spend_logs_metadata_trims_model_map_nulls_and_openai_params():
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _get_spend_logs_metadata
+
+    model_info = {
+        "model_map_key": "anthropic/deepseek-v4.1-flash-1017",
+        "model_map_value": {
+            "key": "d0eec9e8-3401-4a01-93a2-987530c0f50c",
+            "mode": "chat",
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 0.0000003,
+            "output_cost_per_token": 0.0000012,
+            "rpm": None,
+            "tpm": None,
+            "max_tokens": None,
+            "supported_openai_params": ["stream", "stop", "temperature"],
+        },
+    }
+    metadata = _get_spend_logs_metadata(
+        metadata={},
+        model_map_information=model_info,  # type: ignore[arg-type]
+    )
+    cleaned = metadata["model_map_information"]
+    assert isinstance(cleaned, dict)
+    assert cleaned["model_map_key"] == "anthropic/deepseek-v4.1-flash-1017"
+    assert cleaned["model_map_value"] == {
+        "key": "d0eec9e8-3401-4a01-93a2-987530c0f50c",
+        "mode": "chat",
+        "litellm_provider": "anthropic",
+        "input_cost_per_token": 0.0000003,
+        "output_cost_per_token": 0.0000012,
+    }
+    assert "supported_openai_params" in model_info["model_map_value"]
