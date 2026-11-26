@@ -135,6 +135,22 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
             chars = len(raw_input)
         elif isinstance(raw_input, list):
             chars = _estimate_messages_chars(raw_input) + sum(len(x) for x in raw_input if isinstance(x, str))
+    # Physical byte-size fast-fail (413001 guard) before hitting upstream
+    max_bytes_raw = os.getenv("TENCENT_MAAS_MAX_BODY_BYTES", "12000000").strip()
+    try:
+        max_body_bytes = int(max_bytes_raw)
+    except ValueError:
+        max_body_bytes = 12_000_000
+    if max_body_bytes > 0 and chars > max_body_bytes:
+        import litellm as _litellm
+        raise _litellm.ContextWindowExceededError(
+            message=(
+                f"Request body too large (~{chars / 1_000_000:.1f} MB > {max_body_bytes / 1_000_000:.1f} MB limit). "
+                "请求体过大，请减少附件/单次输入体积或使用 /compact 压缩会话。"
+            ),
+            model=str(kwargs.get("model") or ""),
+            llm_provider="openai",
+        )
     # Fast path: < 2.8M chars cannot realistically exceed 1M tokens; skip tokenizer overhead
     if chars < 2_800_000:
         return
@@ -167,8 +183,24 @@ def _is_tencent_maas(kwargs: Mapping[str, Any]) -> bool:
     return any(host in api_base for host in _target_hosts())
 
 
+def _is_domestic_non_openai(kwargs: Mapping[str, Any]) -> bool:
+    api_base = _extract_api_base(kwargs).lower()
+    model = str(kwargs.get("model") or "").lower()
+    if any(h in api_base for h in ("tencentmaas.com", "deepseek.com", "bigmodel.cn", "dashscope", "volces.com")):
+        return True
+    return any(k in model for k in ("deepseek", "v4.1flash", "v4pro", "glm", "qwen"))
+
+
+_UNSUPPORTED_NON_OPENAI_TOOL_PREFIXES = (
+    "web_search",
+    "file_search",
+    "code_interpreter",
+    "computer_use",
+)
+
+
 def _strip_schema_meta(obj: Any) -> Any:
-    """Recursively strip JSON Schema meta keys (e.g. $schema) that MaaS may reject."""
+    """Recursively strip JSON Schema meta keys (e.g. $schema) that non-OpenAI backends may reject."""
     if isinstance(obj, dict):
         return {
             k: _strip_schema_meta(v)
@@ -188,16 +220,57 @@ def sanitize_tools(tools: Any) -> Any:
         if not isinstance(tool, dict):
             cleaned.append(tool)
             continue
+        ttype = str(tool.get("type") or "").lower()
+        if any(ttype == p or ttype.startswith(p) for p in _UNSUPPORTED_NON_OPENAI_TOOL_PREFIXES):
+            continue
         t = dict(tool)
-        if t.get("type") == "function" and isinstance(t.get("function"), dict):
-            fn = dict(t["function"])
-            # OpenAI-only strict structured-outputs flag; Tencent MaaS may reject it
-            fn.pop("strict", None)
-            if "parameters" in fn and isinstance(fn["parameters"], dict):
-                fn["parameters"] = _strip_schema_meta(fn["parameters"])
-            t["function"] = fn
+        if t.get("type") == "function":
+            t.pop("strict", None)
+            if isinstance(t.get("parameters"), dict):
+                t["parameters"] = _strip_schema_meta(t["parameters"])
+            if isinstance(t.get("function"), dict):
+                fn = dict(t["function"])
+                fn.pop("strict", None)
+                if "parameters" in fn and isinstance(fn["parameters"], dict):
+                    fn["parameters"] = _strip_schema_meta(fn["parameters"])
+                t["function"] = fn
         cleaned.append(t)
     return cleaned
+
+
+def _ensure_json_keyword_if_needed(data: dict[str, Any]) -> None:
+    """Ensure 'json' appears in prompt when json_object format is requested."""
+    rf = data.get("response_format")
+    txt = data.get("text")
+    fmt = txt.get("format") if isinstance(txt, Mapping) else None
+    wants_json = (
+        (isinstance(rf, Mapping) and rf.get("type") == "json_object")
+        or (isinstance(fmt, Mapping) and fmt.get("type") == "json_object")
+    )
+    if not wants_json:
+        return
+    instr = data.get("instructions")
+    if isinstance(instr, str) and "json" in instr.lower():
+        return
+    for key in ("messages", "input"):
+        val = data.get(key)
+        if isinstance(val, str) and "json" in val.lower():
+            return
+        if isinstance(val, list) and "json" in json.dumps(val, ensure_ascii=False).lower():
+            return
+    msgs = data.get("messages")
+    if isinstance(msgs, list):
+        for m in msgs:
+            if isinstance(m, dict) and m.get("role") in ("system", "developer") and isinstance(m.get("content"), str):
+                m["content"] = (m["content"] + "\nRespond in valid JSON.").strip()
+                return
+        msgs.insert(0, {"role": "system", "content": "Respond in valid JSON."})
+        return
+    inp = data.get("input")
+    if isinstance(inp, list):
+        inp.insert(0, {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Respond in valid JSON."}]})
+    elif isinstance(inp, str):
+        data["input"] = f"Respond in valid JSON.\n\n{inp}"
 
 
 def _sanitize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
@@ -452,6 +525,7 @@ class TencentMaaSAdapter(CustomLogger):
     ) -> dict:
         if not _is_enabled():
             return data
+        _ensure_json_keyword_if_needed(data)
         _rewrite_codex_compaction_input(data)
         model_name = str(data.get("model") or "").lower()
         if any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro")):
@@ -510,8 +584,34 @@ class TencentMaaSAdapter(CustomLogger):
     async def async_pre_call_deployment_hook(
         self, kwargs: dict[str, Any], call_type: Optional[CallTypes]
     ) -> Optional[dict[str, Any]]:
-        if not _is_enabled() or not _is_tencent_maas(kwargs):
+        if not _is_enabled():
             return None
+        is_maas = _is_tencent_maas(kwargs)
+        if not is_maas:
+            if not _is_domestic_non_openai(kwargs):
+                return None
+            modified = dict(kwargs)
+            changed = False
+            if "tools" in modified and isinstance(modified["tools"], list):
+                cleaned_tools = sanitize_tools(modified["tools"])
+                if cleaned_tools:
+                    modified["tools"] = cleaned_tools
+                else:
+                    modified.pop("tools", None)
+                    modified.pop("tool_choice", None)
+                changed = True
+            opt = modified.get("optional_params")
+            if isinstance(opt, dict) and "tools" in opt and isinstance(opt["tools"], list):
+                opt_copy = dict(opt)
+                cleaned_opt_tools = sanitize_tools(opt_copy["tools"])
+                if cleaned_opt_tools:
+                    opt_copy["tools"] = cleaned_opt_tools
+                else:
+                    opt_copy.pop("tools", None)
+                    opt_copy.pop("tool_choice", None)
+                modified["optional_params"] = opt_copy
+                changed = True
+            return modified if changed else None
 
         _check_input_token_limit(kwargs)
 
@@ -527,7 +627,12 @@ class TencentMaaSAdapter(CustomLogger):
             changed = True
 
         if "tools" in modified and isinstance(modified["tools"], list):
-            modified["tools"] = sanitize_tools(modified["tools"])
+            cleaned_tools = sanitize_tools(modified["tools"])
+            if cleaned_tools:
+                modified["tools"] = cleaned_tools
+            else:
+                modified.pop("tools", None)
+                modified.pop("tool_choice", None)
             changed = True
 
         opt = modified.get("optional_params")
@@ -535,7 +640,12 @@ class TencentMaaSAdapter(CustomLogger):
             opt_copy = dict(opt)
             opt_changed = False
             if "tools" in opt_copy and isinstance(opt_copy["tools"], list):
-                opt_copy["tools"] = sanitize_tools(opt_copy["tools"])
+                cleaned_opt_tools = sanitize_tools(opt_copy["tools"])
+                if cleaned_opt_tools:
+                    opt_copy["tools"] = cleaned_opt_tools
+                else:
+                    opt_copy.pop("tools", None)
+                    opt_copy.pop("tool_choice", None)
                 opt_changed = True
             if _clamp_token_limits(opt_copy, cap):
                 opt_changed = True
