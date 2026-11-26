@@ -310,7 +310,7 @@ def _uses_deepseek_wire_compatibility(provider: str | None, model_info: object) 
 
 
 def _provider_messages_config(
-    model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
+    model: str, custom_llm_provider: str | None, api_base: str | None, model_info: object = None
 ) -> BaseAnthropicMessagesConfig | None:
     if _uses_deepseek_wire_compatibility(custom_llm_provider, model_info):
         from litellm.llms.deepseek.messages.transformation import (
@@ -332,7 +332,7 @@ def _provider_messages_config(
 def _native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
-    native_config: Final = _provider_messages_config(model, custom_llm_provider, model_info, api_base)
+    native_config: Final = _provider_messages_config(model, custom_llm_provider, api_base, model_info)
     if native_config is not None or not _deployment_passes_through_anthropic_messages(model_info):
         return native_config
     from litellm.llms.openai_like.messages.transformation import (
