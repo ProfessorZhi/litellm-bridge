@@ -607,6 +607,8 @@ class TencentMaaSAdapter(CustomLogger):
         _rewrite_codex_compaction_input(data)
         if _is_domestic_non_openai(data):
             _strip_unsupported_params(data, _DOMESTIC_UNSUPPORTED_PARAMS)
+        if _is_sol_or_basispoints(data) and str(call_type or "").lower().startswith("anthropic_messages"):
+            _sanitize_tools_in_container(data)
         model_name = str(data.get("model") or "").lower()
         if any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro")):
             _check_input_token_limit(data)
