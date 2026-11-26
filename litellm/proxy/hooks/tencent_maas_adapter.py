@@ -191,6 +191,68 @@ def _is_domestic_non_openai(kwargs: Mapping[str, Any]) -> bool:
     return any(k in model for k in ("deepseek", "v4.1flash", "v4pro", "glm", "qwen"))
 
 
+_DOMESTIC_UNSUPPORTED_PARAMS = ("context_management",)
+
+
+def _is_sol_or_basispoints(kwargs: Mapping[str, Any]) -> bool:
+    api_base = _extract_api_base(kwargs).lower()
+    model = str(kwargs.get("model") or "").lower()
+    if "basispoints" in api_base:
+        return True
+    return model.endswith("-sol")
+
+
+def _strip_unsupported_params(container: dict[str, Any], keys: tuple[str, ...]) -> bool:
+    changed = False
+    for k in keys:
+        if k in container:
+            container.pop(k, None)
+            changed = True
+    return changed
+
+
+def _normalize_basispoints_tool_choice(container: dict[str, Any]) -> bool:
+    tc = container.get("tool_choice")
+    if tc is not None and tc not in ("auto", "none"):
+        container["tool_choice"] = "auto"
+        return True
+    return False
+
+
+def _sanitize_tools_in_container(container: dict[str, Any]) -> bool:
+    if "tools" not in container or not isinstance(container["tools"], list):
+        return False
+    cleaned_tools = sanitize_tools(container["tools"])
+    if cleaned_tools:
+        container["tools"] = cleaned_tools
+    else:
+        container.pop("tools", None)
+        container.pop("tool_choice", None)
+    return True
+
+
+def _rewrite_anthropic_openai_alias(data: dict[str, Any], call_type: str) -> None:
+    if not str(call_type or "").lower().startswith("anthropic_messages"):
+        return
+    model = data.get("model")
+    if not isinstance(model, str) or not model.lower().endswith("-openai"):
+        return
+    candidate = model[:-7] + "-anthropic"
+    try:
+        from litellm.proxy import proxy_server
+        router = getattr(proxy_server, "llm_router", None)
+        model_names = getattr(router, "model_names", None) or ()
+        if candidate in model_names:
+            data["model"] = candidate
+            verbose_proxy_logger.debug(
+                "[tencent_maas_adapter] rewrote anthropic_messages model %s -> %s",
+                model,
+                candidate,
+            )
+    except Exception:
+        pass
+
+
 _UNSUPPORTED_NON_OPENAI_TOOL_PREFIXES = (
     "web_search",
     "file_search",
@@ -298,6 +360,24 @@ def _sanitize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _sanitize_content_value(content: Any) -> Any:
+    if content is None:
+        return ""
+    if not isinstance(content, list):
+        return content
+    kept: list[Any] = []
+    for block in content:
+        if (
+            isinstance(block, dict)
+            and block.get("type") == "thinking"
+            and not str(block.get("thinking") or "").strip()
+            and not block.get("signature")
+        ):
+            continue
+        kept.append(block)
+    return kept if kept else ""
+
+
 def sanitize_messages(messages: Any) -> Any:
     if not isinstance(messages, list):
         return messages
@@ -313,13 +393,11 @@ def sanitize_messages(messages: Any) -> Any:
         if role == "system":
             msg = {k: raw[k] for k in raw if k in _SYSTEM_ALLOWED_KEYS}
             msg["role"] = "system"
-            if msg.get("content") is None:
-                msg["content"] = ""
+            msg["content"] = _sanitize_content_value(msg.get("content"))
         elif role == "user":
             msg = {k: raw[k] for k in raw if k in _USER_ALLOWED_KEYS}
             msg["role"] = "user"
-            if msg.get("content") is None:
-                msg["content"] = ""
+            msg["content"] = _sanitize_content_value(msg.get("content"))
         elif role == "assistant":
             msg = {k: raw[k] for k in raw if k in _ASSISTANT_ALLOWED_KEYS}
             msg["role"] = "assistant"
@@ -329,13 +407,12 @@ def sanitize_messages(messages: Any) -> Any:
                     msg["tool_calls"] = tcs
                 else:
                     msg.pop("tool_calls", None)
-            if msg.get("content") is None:
-                msg["content"] = ""
+            msg["content"] = _sanitize_content_value(msg.get("content"))
         elif role == "tool":
             msg = {k: raw[k] for k in raw if k in _TOOL_ALLOWED_KEYS}
             msg["role"] = "tool"
             content = msg.get("content")
-            if content is None:
+            if content is None or (isinstance(content, list) and not content):
                 msg["content"] = ""
             elif not isinstance(content, str):
                 msg["content"] = json.dumps(content, ensure_ascii=False)
@@ -525,8 +602,11 @@ class TencentMaaSAdapter(CustomLogger):
     ) -> dict:
         if not _is_enabled():
             return data
+        _rewrite_anthropic_openai_alias(data, call_type)
         _ensure_json_keyword_if_needed(data)
         _rewrite_codex_compaction_input(data)
+        if _is_domestic_non_openai(data):
+            _strip_unsupported_params(data, _DOMESTIC_UNSUPPORTED_PARAMS)
         model_name = str(data.get("model") or "").lower()
         if any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro")):
             _check_input_token_limit(data)
@@ -587,67 +667,50 @@ class TencentMaaSAdapter(CustomLogger):
         if not _is_enabled():
             return None
         is_maas = _is_tencent_maas(kwargs)
-        if not is_maas:
-            if not _is_domestic_non_openai(kwargs):
-                return None
-            modified = dict(kwargs)
-            changed = False
-            if "tools" in modified and isinstance(modified["tools"], list):
-                cleaned_tools = sanitize_tools(modified["tools"])
-                if cleaned_tools:
-                    modified["tools"] = cleaned_tools
-                else:
-                    modified.pop("tools", None)
-                    modified.pop("tool_choice", None)
-                changed = True
-            opt = modified.get("optional_params")
-            if isinstance(opt, dict) and "tools" in opt and isinstance(opt["tools"], list):
-                opt_copy = dict(opt)
-                cleaned_opt_tools = sanitize_tools(opt_copy["tools"])
-                if cleaned_opt_tools:
-                    opt_copy["tools"] = cleaned_opt_tools
-                else:
-                    opt_copy.pop("tools", None)
-                    opt_copy.pop("tool_choice", None)
-                modified["optional_params"] = opt_copy
-                changed = True
-            return modified if changed else None
+        is_domestic = _is_domestic_non_openai(kwargs)
+        is_sol = _is_sol_or_basispoints(kwargs)
+        if not (is_maas or is_domestic or is_sol):
+            return None
 
-        _check_input_token_limit(kwargs)
+        if is_maas:
+            _check_input_token_limit(kwargs)
 
         modified = dict(kwargs)
         changed = False
+        is_anthropic_call = "anthropic_messages" in str(call_type or "").lower()
+        sanitize_outbound_tools = is_maas or is_domestic or (is_sol and is_anthropic_call)
 
-        cap = _max_completion_tokens_cap(modified)
-        if _clamp_token_limits(modified, cap):
+        if is_maas:
+            cap = _max_completion_tokens_cap(modified)
+            if _clamp_token_limits(modified, cap):
+                changed = True
+            if "messages" in modified and isinstance(modified["messages"], list):
+                modified["messages"] = sanitize_messages(copy.deepcopy(modified["messages"]))
+                changed = True
+        else:
+            cap = 0
+
+        if is_maas or is_domestic:
+            if _strip_unsupported_params(modified, _DOMESTIC_UNSUPPORTED_PARAMS):
+                changed = True
+
+        if sanitize_outbound_tools and _sanitize_tools_in_container(modified):
             changed = True
 
-        if "messages" in modified and isinstance(modified["messages"], list):
-            modified["messages"] = sanitize_messages(copy.deepcopy(modified["messages"]))
-            changed = True
-
-        if "tools" in modified and isinstance(modified["tools"], list):
-            cleaned_tools = sanitize_tools(modified["tools"])
-            if cleaned_tools:
-                modified["tools"] = cleaned_tools
-            else:
-                modified.pop("tools", None)
-                modified.pop("tool_choice", None)
+        if is_sol and _normalize_basispoints_tool_choice(modified):
             changed = True
 
         opt = modified.get("optional_params")
         if isinstance(opt, dict):
             opt_copy = dict(opt)
             opt_changed = False
-            if "tools" in opt_copy and isinstance(opt_copy["tools"], list):
-                cleaned_opt_tools = sanitize_tools(opt_copy["tools"])
-                if cleaned_opt_tools:
-                    opt_copy["tools"] = cleaned_opt_tools
-                else:
-                    opt_copy.pop("tools", None)
-                    opt_copy.pop("tool_choice", None)
+            if (is_maas or is_domestic) and _strip_unsupported_params(opt_copy, _DOMESTIC_UNSUPPORTED_PARAMS):
                 opt_changed = True
-            if _clamp_token_limits(opt_copy, cap):
+            if sanitize_outbound_tools and _sanitize_tools_in_container(opt_copy):
+                opt_changed = True
+            if is_sol and _normalize_basispoints_tool_choice(opt_copy):
+                opt_changed = True
+            if is_maas and _clamp_token_limits(opt_copy, cap):
                 opt_changed = True
             if opt_changed:
                 modified["optional_params"] = opt_copy
