@@ -13,7 +13,6 @@ import Link from "next/link";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { BlogDropdown } from "./Navbar/BlogDropdown/BlogDropdown";
-import { GuideButtons } from "./Navbar/GuideButtons/GuideButtons";
 import { DocsLink } from "./Navbar/DocsLink/DocsLink";
 import { CommunityEngagementButtons } from "./Navbar/CommunityEngagementButtons/CommunityEngagementButtons";
 import { cn } from "@/lib/cva.config";
@@ -154,7 +153,6 @@ const Navbar: React.FC<NavbarProps> = ({
               aria-label={t("shell.navbar.productDocs")}
               className={`flex min-w-0 items-center gap-2 ${showWorkerSwitch ? "border-l border-border pl-4" : ""}`}
             >
-              <GuideButtons />
               <DocsLink />
               <BlogDropdown />
             </nav>
