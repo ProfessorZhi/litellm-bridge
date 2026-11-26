@@ -194,12 +194,40 @@ def _is_domestic_non_openai(kwargs: Mapping[str, Any]) -> bool:
 _DOMESTIC_UNSUPPORTED_PARAMS = ("context_management",)
 
 
+def _extract_model_group(kwargs: Mapping[str, Any]) -> str:
+    for container in (kwargs, kwargs.get("litellm_params")):
+        if isinstance(container, Mapping):
+            meta = container.get("metadata")
+            if isinstance(meta, Mapping) and isinstance(meta.get("model_group"), str):
+                return meta["model_group"]
+    return ""
+
+
 def _is_sol_or_basispoints(kwargs: Mapping[str, Any]) -> bool:
     api_base = _extract_api_base(kwargs).lower()
-    model = str(kwargs.get("model") or "").lower()
     if "basispoints" in api_base:
         return True
-    return model.endswith("-sol")
+    model = str(kwargs.get("model") or "").lower()
+    mg = _extract_model_group(kwargs).lower()
+    return model.endswith("-sol") or mg.endswith("-sol")
+
+
+def _strip_web_search_preview(container: dict[str, Any]) -> bool:
+    tools = container.get("tools")
+    if not isinstance(tools, list):
+        return False
+    kept = [
+        t for t in tools
+        if not (isinstance(t, dict) and str(t.get("type") or "").lower().startswith("web_search_preview"))
+    ]
+    if len(kept) == len(tools):
+        return False
+    if kept:
+        container["tools"] = kept
+    else:
+        container.pop("tools", None)
+        container.pop("tool_choice", None)
+    return True
 
 
 def _strip_unsupported_params(container: dict[str, Any], keys: tuple[str, ...]) -> bool:
@@ -699,6 +727,8 @@ class TencentMaaSAdapter(CustomLogger):
         if sanitize_outbound_tools and _sanitize_tools_in_container(modified):
             changed = True
 
+        if is_sol and _strip_web_search_preview(modified):
+            changed = True
         if is_sol and _normalize_basispoints_tool_choice(modified):
             changed = True
 
@@ -709,6 +739,8 @@ class TencentMaaSAdapter(CustomLogger):
             if (is_maas or is_domestic) and _strip_unsupported_params(opt_copy, _DOMESTIC_UNSUPPORTED_PARAMS):
                 opt_changed = True
             if sanitize_outbound_tools and _sanitize_tools_in_container(opt_copy):
+                opt_changed = True
+            if is_sol and _strip_web_search_preview(opt_copy):
                 opt_changed = True
             if is_sol and _normalize_basispoints_tool_choice(opt_copy):
                 opt_changed = True
