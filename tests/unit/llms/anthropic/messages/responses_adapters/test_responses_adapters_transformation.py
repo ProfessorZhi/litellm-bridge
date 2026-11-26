@@ -3,6 +3,7 @@ Tests for LiteLLMAnthropicToResponsesAPIAdapter
 (litellm/llms/anthropic/messages/responses_adapters/transformation.py)
 """
 
+import copy
 import json
 import os
 from collections.abc import Mapping
@@ -217,8 +218,8 @@ class TestOutputConfigStructuredOutput:
         assert kwargs["text"]["format"]["schema"] == self._SCHEMA
         assert kwargs["text"]["format"]["strict"] is False
 
-    def test_optional_property_stays_out_of_required_list(self):
-        """A property absent from required must stay absent from required in the translated schema."""
+    def test_optional_property_stays_out_of_required_list_when_not_strict(self):
+        """Without strict, a property absent from required stays absent from required in the translated schema."""
         schema = {
             "type": "object",
             "properties": {
@@ -228,7 +229,7 @@ class TestOutputConfigStructuredOutput:
             "required": ["name"],
             "additionalProperties": False,
         }
-        req = _make_request(output_format={"type": "json_schema", "schema": schema})
+        req = _make_request(output_format={"type": "json_schema", "schema": schema, "strict": False})
         kwargs = _ADAPTER.translate_request(req)
         fmt_schema = kwargs["text"]["format"]["schema"]
         assert fmt_schema["required"] == ["name"]
@@ -246,6 +247,79 @@ class TestOutputConfigStructuredOutput:
 
         assert output_format == snapshot
         assert req["output_format"] == snapshot
+
+    @pytest.mark.parametrize("format_field", ("output_format", "output_config"))
+    @pytest.mark.parametrize("strict_options", ({}, {"strict": True}))
+    def test_strict_schema_closes_every_object_like_messages_to_chat_adapter(
+        self,
+        format_field: Literal["output_format", "output_config"],
+        strict_options: Mapping[str, bool],
+    ) -> None:
+        """Regression for #51200: strict output schemas must be closed at every nesting level."""
+
+        def open_object(properties: Mapping[str, object], required: list[str]) -> dict[str, object]:
+            return {"type": "object", "properties": properties, "required": required, "additionalProperties": True}
+
+        def closed_object(properties: Mapping[str, object]) -> dict[str, object]:
+            return {
+                "type": "object",
+                "properties": properties,
+                "required": list(properties),
+                "additionalProperties": False,
+            }
+
+        schema: Final = {
+            **open_object(
+                {
+                    "entry": open_object({"value": {"type": "string"}, "note": {"type": "string"}}, ["value"]),
+                    "rows": {"type": "array", "items": open_object({"id": {"type": "integer"}}, [])},
+                    "choice": {"anyOf": [open_object({"a": {"type": "string"}}, []), {"type": "null"}]},
+                    "ref": {"$ref": "#/$defs/Item"},
+                    "maybe": {**open_object({"flag": {"type": "boolean"}}, []), "type": ["object", "null"]},
+                },
+                ["entry"],
+            ),
+            "$defs": {"Item": open_object({"label": {"type": "string"}}, [])},
+        }
+        output_format: Final = {"type": "json_schema", "schema": schema, **strict_options}
+        snapshot: Final = copy.deepcopy(output_format)
+        request: Final = _make_request(
+            **{format_field: output_format if format_field == "output_format" else {"format": output_format}}
+        )
+        expected_schema: Final = {
+            **closed_object(
+                {
+                    "entry": closed_object({"value": {"type": "string"}, "note": {"type": "string"}}),
+                    "rows": {"type": "array", "items": closed_object({"id": {"type": "integer"}})},
+                    "choice": {"anyOf": [closed_object({"a": {"type": "string"}}), {"type": "null"}]},
+                    "ref": {"$ref": "#/$defs/Item"},
+                    "maybe": {**closed_object({"flag": {"type": "boolean"}}), "type": ["object", "null"]},
+                }
+            ),
+            "$defs": {"Item": closed_object({"label": {"type": "string"}})},
+        }
+
+        translated: Final = _ADAPTER.translate_request(request)
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert translated["text"] == {
+            "format": {"type": "json_schema", "name": "structured_output", "schema": expected_schema, "strict": True}
+        }
+        assert chat.get("response_format") == {
+            "type": "json_schema",
+            "json_schema": {"name": "structured_output", "schema": expected_schema, "strict": True},
+        }
+        assert output_format == snapshot
+
+    def test_non_strict_schema_is_forwarded_unchanged(self) -> None:
+        schema: Final = {
+            "type": "object",
+            "properties": {"entry": {"type": "object", "properties": {"value": {"type": "string"}}}},
+            "additionalProperties": True,
+        }
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema, "strict": False})
+
+        assert _ADAPTER.translate_request(request)["text"]["format"]["schema"] == schema
 
 
 # ---------------------------------------------------------------------------
@@ -1113,17 +1187,33 @@ class TestTranslateRequestBroaderCoverage:
         assert "model" in kwargs
         assert "input" in kwargs
 
-    def test_system_string_becomes_instructions(self):
+    def test_system_string_becomes_leading_developer_input(self):
         req = _make_request(system="You are a helpful assistant.")
         kwargs = _ADAPTER.translate_request(req)
-        assert kwargs["instructions"] == "You are a helpful assistant."
+        assert "instructions" not in kwargs
+        assert kwargs["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "You are a helpful assistant."}],
+        }
+
+    @pytest.mark.parametrize("system", ["Be brief.", [{"type": "text", "text": "Be brief."}]])
+    def test_chained_turn_keeps_system_in_instructions(self, system: str | list[dict[str, str]]) -> None:
+        kwargs: Final = _ADAPTER.translate_request(_make_request(system=system), preserve_system_instructions=True)
+        assert kwargs["instructions"] == "Be brief."
+        assert kwargs["input"] == [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+        ]
+
+    @pytest.mark.parametrize("system", [None, "", [], [{"type": "image", "source": {}}]])
+    def test_empty_or_non_text_system_adds_no_instruction_message(self, system: object) -> None:
+        kwargs: Final = _ADAPTER.translate_request(_make_request(system=system))
+        assert not kwargs.get("instructions")
+        assert kwargs["input"] == [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+        ]
 
     def test_top_level_system_and_midturn_correction_are_not_duplicated(self):
-        """
-        Request level: the trusted top-level prompt goes to `instructions` only, and the
-        in-sequence correction stays a `role: "system"` input item in its original position.
-        Neither appears twice, and the surrounding turns keep their order.
-        """
         req = _make_request(
             system="Trusted top-level prompt.",
             messages=[
@@ -1135,8 +1225,13 @@ class TestTranslateRequestBroaderCoverage:
 
         kwargs = _ADAPTER.translate_request(req)
 
-        assert kwargs["instructions"] == "Trusted top-level prompt."
+        assert "instructions" not in kwargs
         assert kwargs["input"] == [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "Trusted top-level prompt."}],
+            },
             {
                 "type": "message",
                 "role": "user",
@@ -1154,7 +1249,7 @@ class TestTranslateRequestBroaderCoverage:
             },
         ]
 
-    def test_system_list_of_text_blocks_joined(self):
+    def test_system_list_of_text_blocks_preserved_in_developer_input(self):
         req = _make_request(
             system=[
                 {"type": "text", "text": "Be concise."},
@@ -1162,7 +1257,12 @@ class TestTranslateRequestBroaderCoverage:
             ]
         )
         kwargs = _ADAPTER.translate_request(req)
-        assert kwargs["instructions"] == "Be concise.\nBe helpful."
+        assert "instructions" not in kwargs
+        assert kwargs["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Be concise."}, {"type": "input_text", "text": "Be helpful."}],
+        }
 
     def test_system_list_skips_non_text_blocks(self):
         req = _make_request(
@@ -1172,7 +1272,8 @@ class TestTranslateRequestBroaderCoverage:
             ]
         )
         kwargs = _ADAPTER.translate_request(req)
-        assert kwargs["instructions"] == "Only text matters."
+        assert "instructions" not in kwargs
+        assert kwargs["input"][0]["content"] == [{"type": "input_text", "text": "Only text matters."}]
 
     def test_max_tokens_mapped_to_max_output_tokens(self):
         req = _make_request(max_tokens=512)
@@ -2126,15 +2227,18 @@ class TestPromptCacheBreakpointToResponses:
 
     EXPLICIT = {"mode": "explicit"}
 
-    def test_system_with_breakpoint_becomes_leading_developer_message(self):
-        request = _make_request(
+    @pytest.mark.parametrize("preserve_system_instructions", [False, True])
+    def test_system_with_breakpoint_becomes_leading_developer_message(
+        self, preserve_system_instructions: bool
+    ) -> None:
+        request: Final = _make_request(
             model="openai/gpt-5.6",
             system=[
                 {"type": "text", "text": "Be concise."},
                 {"type": "text", "text": "Be helpful.", "prompt_cache_breakpoint": self.EXPLICIT},
             ],
         )
-        kwargs = _ADAPTER.translate_request(request)
+        kwargs: Final = _ADAPTER.translate_request(request, preserve_system_instructions=preserve_system_instructions)
         assert "instructions" not in kwargs
         assert kwargs["input"] == [
             {
@@ -2148,20 +2252,32 @@ class TestPromptCacheBreakpointToResponses:
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
         ]
 
-    def test_system_without_breakpoint_still_becomes_instructions(self):
+    def test_system_without_breakpoint_becomes_developer_input(self):
         request = _make_request(
             system=[{"type": "text", "text": "Be concise."}, {"type": "text", "text": "Be helpful."}]
         )
         kwargs = _ADAPTER.translate_request(request)
-        assert kwargs["instructions"] == "Be concise.\nBe helpful."
+        assert "instructions" not in kwargs
         assert kwargs["input"] == [
-            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [
+                    {"type": "input_text", "text": "Be concise."},
+                    {"type": "input_text", "text": "Be helpful."},
+                ],
+            },
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
         ]
 
-    def test_system_string_still_becomes_instructions(self):
+    def test_system_string_becomes_developer_input(self):
         kwargs = _ADAPTER.translate_request(_make_request(system="Be concise."))
-        assert kwargs["instructions"] == "Be concise."
-        assert kwargs["input"][0]["role"] == "user"
+        assert "instructions" not in kwargs
+        assert kwargs["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Be concise."}],
+        }
 
     def test_system_with_breakpoint_skips_non_text_blocks(self):
         request = _make_request(

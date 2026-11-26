@@ -59,6 +59,7 @@ def _refuse(model: str, reason: str) -> NoReturn:
 
 
 _TOOL_LIST: Final = TypeAdapter(list[object])
+_REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
 _TOOL_FIELDS: Final = TypeAdapter(dict[object, object])
 
 
@@ -75,6 +76,20 @@ def _custom_tool_without_type(tool: object) -> Mapping[object, object] | None:
 def _sanitized_tool(tool: object) -> object:
     stripped: Final = _custom_tool_without_type(tool)
     return tool if stripped is None else stripped
+
+
+def sanitize_tools_for_deepseek(tools: Sequence[object]) -> Sequence[object]:
+    return [_sanitized_tool(tool) for tool in tools]
+
+
+def deepseek_anthropic_base(api_base: str | None) -> str:
+    configured: Final = DeepSeekAnthropicMessagesConfig.get_api_base(api_base=api_base).rstrip("/")
+    if configured.endswith("/v1/messages") and "/anthropic/" in configured:
+        return configured.removesuffix("/v1/messages")
+    stripped: Final = configured.removesuffix("/v1/messages").removesuffix("/v1").removesuffix("/beta")
+    if stripped.endswith("/anthropic") or "/anthropic/" in stripped:
+        return stripped
+    return join_api_base(stripped, "anthropic")
 
 
 class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
@@ -145,25 +160,7 @@ class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
         litellm_params: dict,
         stream: bool | None = None,
     ) -> str:
-        base_url = self.get_api_base(api_base=api_base).rstrip("/")
-
-        if base_url.endswith("/v1/messages") and "/anthropic/" in base_url:
-            return base_url
-        base_url = base_url.removesuffix("/v1/messages")
-        base_url = base_url.removesuffix("/v1")
-        base_url = base_url.removesuffix("/beta")
-
-        if not base_url.endswith("/anthropic") and "/anthropic/" not in base_url:
-            base_url = join_api_base(base_url, "anthropic")
-
-        return join_api_base(base_url, "v1/messages")
-
-    @staticmethod
-    def _sanitize_tools_for_deepseek(tools: object) -> object:
-        if not isinstance(tools, list):
-            return tools
-
-        return [_sanitized_tool(tool) for tool in _TOOL_LIST.validate_python(tools)]
+        return join_api_base(deepseek_anthropic_base(api_base), "v1/messages")
 
     @staticmethod
     def _replace(node: Mapping[str, Any], key: str, value: Any) -> Mapping[str, Any]:
@@ -520,16 +517,24 @@ class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
             str, object
         ],
         litellm_params: GenericLiteLLMParams,
-        headers: dict[str, object],  # mutable-ok: mirrors the base transform signature
-    ) -> dict[str, object]:  # mutable-ok: mirrors the base transform signature
+        headers: dict,
+    ) -> dict:
         self.tools_or_raise(anthropic_messages_optional_request_params.get("tools"), model)
-        anthropic_messages_request: Final[dict[str, object]] = super().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # base transform returns a bare request dict
-            model=model,
-            messages=messages,
-            anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
-            litellm_params=litellm_params,
-            headers=headers,
+        anthropic_messages_request: Final = _REQUEST_FIELDS.validate_python(
+            super().transform_anthropic_messages_request(
+                model=model,
+                messages=messages,
+                anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
+                litellm_params=litellm_params,
+                headers=headers,
+            )
         )
+        tools: Final = anthropic_messages_request.get("tools")
+        if isinstance(tools, list):
+            anthropic_messages_request = {
+                **anthropic_messages_request,
+                "tools": sanitize_tools_for_deepseek(_TOOL_LIST.validate_python(tools)),
+            }
         return self.rewrite_deepseek_tool_blocks(anthropic_messages_request, model)
 
 
@@ -539,15 +544,13 @@ class DeepSeekCompatAnthropicMessagesConfig(AnthropicMessagesConfig):
     def transform_anthropic_messages_request(
         self,
         model: str,
-        messages: list[dict[str, object]],  # mutable-ok: mirrors the base transform signature
-        anthropic_messages_optional_request_params: dict[  # mutable-ok: mirrors the base transform signature
-            str, object
-        ],
+        messages: list[dict[str, object]],
+        anthropic_messages_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict[str, object],  # mutable-ok: mirrors the base transform signature
-    ) -> dict[str, object]:  # mutable-ok: mirrors the base transform signature
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         DeepSeekAnthropicMessagesConfig.tools_or_raise(anthropic_messages_optional_request_params.get("tools"), model)
-        request: Final[dict[str, object]] = super().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # base transform returns a bare request dict
+        request: Final[dict[str, object]] = super().transform_anthropic_messages_request(
             model=model,
             messages=messages,
             anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
