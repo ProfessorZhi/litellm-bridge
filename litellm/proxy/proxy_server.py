@@ -16355,35 +16355,6 @@ def _with_strict_by_default(tools: Sequence[Mapping[str, object]]) -> tuple[Mapp
     )
 
 
-async def _provider_token_count(
-    count_with: Callable[[str, str | None], Awaitable[Union["TokenCountResponse", ProviderCountFailure, None]]],
-    model_to_use: str,
-    settings: TokenCountSettings,
-    local_estimate_allowed: bool,
-) -> Union["TokenCountResponse", ProviderCountFailure, None]:
-    count_model: Final = settings.count_model
-    counted: Final = await (
-        count_with(model_to_use, None) if count_model is None else count_with(count_model.model, count_model.region)
-    )
-    if counted is None:
-        return None
-    if isinstance(counted, TokenCountResponse):
-        if count_model is None:
-            return counted.model_copy(update={"count_source": "provider"})
-        return counted.model_copy(update={"count_source": "token_count_model", "model_used": count_model.model})
-    failure: Final = (
-        counted
-        if count_model is None or count_model.region is None
-        else counted.with_hint(
-            f"This model counts tokens with {count_model.model} in {count_model.region}. "
-            "If that region is not enabled for the AWS account, enable it or set token_count_model in model_info"
-        )
-    )
-    if local_estimate_allowed:
-        return failure
-    raise failure.to_proxy_exception()
-
-
 @dataclass(frozen=True, slots=True)
 class _LocalTokenEstimate:
     total_tokens: int
