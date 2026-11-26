@@ -1,0 +1,582 @@
+"""
+Tencent MaaS (tokenhub.tencentmaas.com) outbound request adapter & 400001 diagnostics.
+
+Runs in `async_pre_call_deployment_hook` (after deployment selection and after
+`/v1/responses -> /v1/chat/completions` conversion, right before the upstream call)
+so it covers both `acompletion` (Aria, Claude Code, ccswitch, SDKs) and
+`aresponses -> acompletion` (Codex direct).
+
+Controlled via env vars:
+  - TENCENT_MAAS_ADAPTER_ENABLED (default: "true")
+  - TENCENT_MAAS_ADAPTER_HOSTS   (default: "tencentmaas.com")
+  - MAAS_DIAG_LOG_DIR            (default: ARIA_LOG_DIR or "/app/aria_logs")
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+from litellm._logging import verbose_proxy_logger
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.utils import CallTypes
+
+_CST = timezone(timedelta(hours=8))
+
+_ASSISTANT_ALLOWED_KEYS = frozenset(
+    {"role", "content", "name", "tool_calls", "reasoning_content"}
+)
+_USER_ALLOWED_KEYS = frozenset({"role", "content", "name"})
+_SYSTEM_ALLOWED_KEYS = frozenset({"role", "content", "name"})
+_TOOL_ALLOWED_KEYS = frozenset({"role", "content", "tool_call_id", "name"})
+
+
+def _is_enabled() -> bool:
+    return os.getenv("TENCENT_MAAS_ADAPTER_ENABLED", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _target_hosts() -> tuple[str, ...]:
+    raw = os.getenv("TENCENT_MAAS_ADAPTER_HOSTS", "tencentmaas.com")
+    return tuple(h.strip().lower() for h in raw.split(",") if h.strip())
+
+
+def _extract_api_base(kwargs: Mapping[str, Any]) -> str:
+    api_base = kwargs.get("api_base")
+    if isinstance(api_base, str) and api_base:
+        return api_base
+    lp = kwargs.get("litellm_params")
+    if isinstance(lp, Mapping):
+        ab = lp.get("api_base")
+        if isinstance(ab, str) and ab:
+            return ab
+    return ""
+
+
+
+def _max_completion_tokens_cap(kwargs: Mapping[str, Any]) -> int:
+    env_raw = os.getenv("TENCENT_MAAS_MAX_COMPLETION_TOKENS", "16384").strip()
+    try:
+        cap = int(env_raw)
+    except ValueError:
+        cap = 16384
+    if cap <= 0:
+        return 0
+    lp = kwargs.get("litellm_params")
+    if isinstance(lp, Mapping):
+        mi = lp.get("model_info")
+        if isinstance(mi, Mapping):
+            mo = mi.get("max_output_tokens")
+            if isinstance(mo, int) and mo > 0:
+                cap = min(cap, mo)
+    return cap
+
+
+def _clamp_token_limits(container: dict[str, Any], cap: int) -> bool:
+    if cap <= 0:
+        return False
+    changed = False
+    for key in ("max_completion_tokens", "max_tokens"):
+        val = container.get(key)
+        if isinstance(val, int) and val > cap:
+            container[key] = cap
+            changed = True
+    return changed
+
+
+
+def _estimate_messages_chars(messages: Any) -> int:
+    if not isinstance(messages, list):
+        return 0
+    total = 0
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            total += len(c)
+        elif isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    total += len(part["text"])
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    fn = tc.get("function")
+                    if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                        total += len(fn["arguments"])
+    return total
+
+
+def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
+    """Fast-fail obvious >1Mi payloads with standard context_length_exceeded instead of 10s 400001."""
+    env_raw = os.getenv("TENCENT_MAAS_MAX_INPUT_TOKENS", "1030000").strip()
+    try:
+        max_input = int(env_raw)
+    except ValueError:
+        max_input = 1030000
+    if max_input <= 0:
+        return
+    messages = kwargs.get("messages")
+    raw_input = kwargs.get("input")
+    chars = _estimate_messages_chars(messages)
+    if chars == 0 and raw_input is not None:
+        if isinstance(raw_input, str):
+            chars = len(raw_input)
+        elif isinstance(raw_input, list):
+            chars = _estimate_messages_chars(raw_input) + sum(len(x) for x in raw_input if isinstance(x, str))
+    # Fast path: < 2.8M chars cannot realistically exceed 1M tokens; skip tokenizer overhead
+    if chars < 2_800_000:
+        return
+    try:
+        import litellm
+        if isinstance(messages, list) and messages:
+            toks = litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), messages=messages)
+        elif isinstance(raw_input, str):
+            toks = litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), text=raw_input)
+        else:
+            toks = chars // 3
+    except Exception:
+        toks = chars // 3
+    if toks > max_input:
+        import litellm as _litellm
+        raise _litellm.ContextWindowExceededError(
+            message=(
+                f"This model's maximum context length is 1048576 tokens (estimated {toks} tokens). "
+                "输入上下文已超过腾讯云 1M 上限，请使用 /compact 压缩会话或新开会话。"
+            ),
+            model=str(kwargs.get("model") or ""),
+            llm_provider="openai",
+        )
+
+
+def _is_tencent_maas(kwargs: Mapping[str, Any]) -> bool:
+    api_base = _extract_api_base(kwargs).lower()
+    if not api_base:
+        return False
+    return any(host in api_base for host in _target_hosts())
+
+
+def _strip_schema_meta(obj: Any) -> Any:
+    """Recursively strip JSON Schema meta keys (e.g. $schema) that MaaS may reject."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_schema_meta(v)
+            for k, v in obj.items()
+            if k not in ("$schema",)
+        }
+    if isinstance(obj, list):
+        return [_strip_schema_meta(item) for item in obj]
+    return obj
+
+
+def sanitize_tools(tools: Any) -> Any:
+    if not isinstance(tools, list):
+        return tools
+    cleaned: list[Any] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            cleaned.append(tool)
+            continue
+        t = dict(tool)
+        if t.get("type") == "function" and isinstance(t.get("function"), dict):
+            fn = dict(t["function"])
+            # OpenAI-only strict structured-outputs flag; Tencent MaaS may reject it
+            fn.pop("strict", None)
+            if "parameters" in fn and isinstance(fn["parameters"], dict):
+                fn["parameters"] = _strip_schema_meta(fn["parameters"])
+            t["function"] = fn
+        cleaned.append(t)
+    return cleaned
+
+
+def _sanitize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
+    if not isinstance(tool_calls, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        clean_fn: dict[str, Any] = {}
+        if isinstance(fn, dict):
+            if "name" in fn:
+                clean_fn["name"] = fn["name"]
+            args = fn.get("arguments", "{}")
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            clean_fn["arguments"] = args
+        item: dict[str, Any] = {
+            "id": tc.get("id", ""),
+            "type": tc.get("type", "function"),
+            "function": clean_fn,
+        }
+        out.append(item)
+    return out
+
+
+def sanitize_messages(messages: Any) -> Any:
+    if not isinstance(messages, list):
+        return messages
+
+    cleaned: list[dict[str, Any]] = []
+    for raw in messages:
+        if not isinstance(raw, dict):
+            continue
+        role = raw.get("role", "")
+        if role == "developer":
+            role = "system"
+
+        if role == "system":
+            msg = {k: raw[k] for k in raw if k in _SYSTEM_ALLOWED_KEYS}
+            msg["role"] = "system"
+            if msg.get("content") is None:
+                msg["content"] = ""
+        elif role == "user":
+            msg = {k: raw[k] for k in raw if k in _USER_ALLOWED_KEYS}
+            msg["role"] = "user"
+            if msg.get("content") is None:
+                msg["content"] = ""
+        elif role == "assistant":
+            msg = {k: raw[k] for k in raw if k in _ASSISTANT_ALLOWED_KEYS}
+            msg["role"] = "assistant"
+            if "tool_calls" in msg:
+                tcs = _sanitize_tool_calls(msg["tool_calls"])
+                if tcs:
+                    msg["tool_calls"] = tcs
+                else:
+                    msg.pop("tool_calls", None)
+            if msg.get("content") is None:
+                msg["content"] = ""
+        elif role == "tool":
+            msg = {k: raw[k] for k in raw if k in _TOOL_ALLOWED_KEYS}
+            msg["role"] = "tool"
+            content = msg.get("content")
+            if content is None:
+                msg["content"] = ""
+            elif not isinstance(content, str):
+                msg["content"] = json.dumps(content, ensure_ascii=False)
+        else:
+            msg = dict(raw)
+
+        # Merge consecutive plain assistant or plain user text messages
+        if (
+            cleaned
+            and cleaned[-1].get("role") == msg.get("role")
+            and msg.get("role") in ("assistant", "user")
+            and "tool_calls" not in cleaned[-1]
+            and "tool_calls" not in msg
+            and isinstance(cleaned[-1].get("content"), str)
+            and isinstance(msg.get("content"), str)
+        ):
+            prev_text = cleaned[-1]["content"]
+            curr_text = msg["content"]
+            if prev_text and curr_text:
+                cleaned[-1]["content"] = f"{prev_text}\n\n{curr_text}"
+            else:
+                cleaned[-1]["content"] = prev_text or curr_text
+            if msg.get("reasoning_content") and not cleaned[-1].get("reasoning_content"):
+                cleaned[-1]["reasoning_content"] = msg["reasoning_content"]
+        else:
+            cleaned.append(msg)
+
+    return cleaned
+
+
+def _build_redacted_shape(kwargs: Mapping[str, Any], error_str: str) -> dict[str, Any]:
+    messages = kwargs.get("messages")
+    msg_shapes: list[dict[str, Any]] = []
+    if isinstance(messages, list):
+        for idx, m in enumerate(messages[:60]):
+            if not isinstance(m, dict):
+                msg_shapes.append({"idx": idx, "type": type(m).__name__})
+                continue
+            content = m.get("content")
+            entry: dict[str, Any] = {
+                "idx": idx,
+                "role": m.get("role"),
+                "keys": sorted(str(k) for k in m.keys()),
+                "content_type": type(content).__name__,
+                "content_len": len(content) if isinstance(content, (str, list)) else 0,
+            }
+            if isinstance(m.get("tool_calls"), list):
+                entry["tool_calls_count"] = len(m["tool_calls"])
+                if m["tool_calls"] and isinstance(m["tool_calls"][0], dict):
+                    tc0 = m["tool_calls"][0]
+                    entry["tc0_keys"] = sorted(str(k) for k in tc0.keys())
+                    if isinstance(tc0.get("function"), dict):
+                        entry["tc0_fn_keys"] = sorted(str(k) for k in tc0["function"].keys())
+            msg_shapes.append(entry)
+
+    tools = kwargs.get("tools")
+    tool_summary: list[dict[str, Any]] = []
+    if isinstance(tools, list):
+        for t in tools[:30]:
+            if isinstance(t, dict):
+                fn = t.get("function") if isinstance(t.get("function"), dict) else {}
+                tool_summary.append(
+                    {
+                        "type": t.get("type"),
+                        "name": fn.get("name"),
+                        "fn_keys": sorted(str(k) for k in fn.keys()),
+                    }
+                )
+
+    opt = kwargs.get("optional_params")
+    opt_keys = sorted(str(k) for k in opt.keys()) if isinstance(opt, Mapping) else []
+
+    return {
+        "ts": datetime.now(_CST).isoformat(),
+        "model": kwargs.get("model"),
+        "call_type": str(kwargs.get("call_type", "")),
+        "api_base": _extract_api_base(kwargs),
+        "messages_count": len(messages) if isinstance(messages, list) else 0,
+        "messages_shape": msg_shapes,
+        "tools_count": len(tools) if isinstance(tools, list) else 0,
+        "tools_summary": tool_summary,
+        "optional_param_keys": opt_keys,
+        "error": error_str[:600],
+    }
+
+
+
+def _rewrite_codex_compaction_input(data: dict[str, Any]) -> None:
+    """Translate Codex remote compaction v2 items for non-OpenAI Responses backends."""
+    inp = data.get("input")
+    if not isinstance(inp, list):
+        return
+    model_name = str(data.get("model") or "").lower()
+    if not any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro", "glm", "qwen")):
+        return
+
+    has_trigger = False
+    new_inp: list[Any] = []
+    for item in inp:
+        if isinstance(item, dict) and item.get("type") == "compaction":
+            summary = str(item.get("encrypted_content") or "")
+            new_inp.append(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": f"[Compacted conversation summary]\n{summary}",
+                        }
+                    ],
+                }
+            )
+        elif isinstance(item, dict) and item.get("type") == "compaction_trigger":
+            has_trigger = True
+            new_inp.append(
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": (
+                                "Summarize the conversation above concisely, preserving key facts, "
+                                "file paths, decisions, errors, and next steps so work can continue seamlessly."
+                            ),
+                        }
+                    ],
+                }
+            )
+        else:
+            new_inp.append(item)
+
+    if new_inp != inp or has_trigger:
+        data["input"] = new_inp
+    if has_trigger:
+        meta = data.get("metadata")
+        if not isinstance(meta, dict):
+            meta = {}
+            data["metadata"] = meta
+        meta["_codex_remote_compact"] = True
+        data.pop("tools", None)
+        data.pop("tool_choice", None)
+
+
+def _extract_chunk_text_and_usage(chunk: Any) -> tuple[str, dict[str, Any] | None]:
+    obj = chunk
+    if hasattr(chunk, "model_dump"):
+        try:
+            obj = chunk.model_dump()
+        except Exception:
+            obj = chunk
+    elif isinstance(chunk, (bytes, str)):
+        s = chunk.decode("utf-8", "ignore") if isinstance(chunk, bytes) else chunk
+        for line in s.splitlines():
+            line = line.strip()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]":
+                try:
+                    obj = json.loads(line[5:].strip())
+                    break
+                except Exception:
+                    pass
+    if not isinstance(obj, dict):
+        return "", None
+    ev_type = obj.get("type")
+    if ev_type == "response.output_text.delta":
+        return str(obj.get("delta") or ""), None
+    if ev_type == "response.completed":
+        resp = obj.get("response") if isinstance(obj.get("response"), dict) else {}
+        usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else None
+        return "", usage
+    choices = obj.get("choices")
+    if isinstance(choices, list) and choices:
+        c0 = choices[0] if isinstance(choices[0], dict) else {}
+        delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else {}
+        return str(delta.get("content") or ""), obj.get("usage") if isinstance(obj.get("usage"), dict) else None
+    return "", None
+
+
+class TencentMaaSAdapter(CustomLogger):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: Any,
+        cache: Any,
+        data: dict,
+        call_type: str,
+    ) -> dict:
+        if not _is_enabled():
+            return data
+        _rewrite_codex_compaction_input(data)
+        model_name = str(data.get("model") or "").lower()
+        if any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro")):
+            _check_input_token_limit(data)
+        return data
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: Any,
+        response: Any,
+        request_data: dict,
+    ):
+        meta = request_data.get("metadata") if isinstance(request_data, dict) else None
+        is_compact = isinstance(meta, dict) and bool(meta.get("_codex_remote_compact"))
+        if not is_compact:
+            async for chunk in response:
+                yield chunk
+            return
+
+        parts: list[str] = []
+        usage: dict[str, Any] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        async for chunk in response:
+            txt, u = _extract_chunk_text_and_usage(chunk)
+            if txt:
+                parts.append(txt)
+            if isinstance(u, dict):
+                usage = u
+
+        summary = "".join(parts).strip() or "Conversation context compacted."
+        resp_id = f"resp_cmp_{uuid.uuid4().hex[:16]}"
+        cmp_item = {
+            "id": f"cmp_{uuid.uuid4().hex[:16]}",
+            "type": "compaction",
+            "encrypted_content": summary,
+        }
+        events = [
+            {
+                "type": "response.created",
+                "response": {"id": resp_id, "object": "response", "status": "in_progress", "output": []},
+            },
+            {"type": "response.output_item.done", "output_index": 0, "item": cmp_item},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": resp_id,
+                    "object": "response",
+                    "status": "completed",
+                    "output": [cmp_item],
+                    "usage": usage,
+                },
+            },
+        ]
+        for ev in events:
+            yield f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, Any], call_type: Optional[CallTypes]
+    ) -> Optional[dict[str, Any]]:
+        if not _is_enabled() or not _is_tencent_maas(kwargs):
+            return None
+
+        _check_input_token_limit(kwargs)
+
+        modified = dict(kwargs)
+        changed = False
+
+        cap = _max_completion_tokens_cap(modified)
+        if _clamp_token_limits(modified, cap):
+            changed = True
+
+        if "messages" in modified and isinstance(modified["messages"], list):
+            modified["messages"] = sanitize_messages(copy.deepcopy(modified["messages"]))
+            changed = True
+
+        if "tools" in modified and isinstance(modified["tools"], list):
+            modified["tools"] = sanitize_tools(modified["tools"])
+            changed = True
+
+        opt = modified.get("optional_params")
+        if isinstance(opt, dict):
+            opt_copy = dict(opt)
+            opt_changed = False
+            if "tools" in opt_copy and isinstance(opt_copy["tools"], list):
+                opt_copy["tools"] = sanitize_tools(opt_copy["tools"])
+                opt_changed = True
+            if _clamp_token_limits(opt_copy, cap):
+                opt_changed = True
+            if opt_changed:
+                modified["optional_params"] = opt_copy
+                changed = True
+
+        if changed:
+            verbose_proxy_logger.debug(
+                "[tencent_maas_adapter] sanitized outbound request for model=%s call_type=%s",
+                modified.get("model"),
+                call_type,
+            )
+            return modified
+        return None
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, Any], response_obj: Any, start_time: Any, end_time: Any
+    ) -> None:
+        if not _is_enabled():
+            return
+        exc = kwargs.get("exception")
+        err_str = f"{exc or ''} {response_obj or ''}"
+        if "400001" not in err_str and "internal MaaS component" not in err_str:
+            return
+        try:
+            log_dir = Path(
+                os.getenv("MAAS_DIAG_LOG_DIR")
+                or os.getenv("ARIA_LOG_DIR")
+                or "/app/aria_logs"
+            )
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = log_dir / f"maas-400001-{datetime.now(_CST).strftime('%Y-%m-%d')}.jsonl"
+            record = _build_redacted_shape(kwargs, err_str)
+            with log_file.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception as diag_err:
+            verbose_proxy_logger.warning(
+                "[tencent_maas_adapter] failed to write 400001 diag snapshot: %s",
+                diag_err,
+            )
+
+
+tencent_maas_adapter = TencentMaaSAdapter()
