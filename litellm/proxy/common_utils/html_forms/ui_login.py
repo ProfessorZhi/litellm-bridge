@@ -16,7 +16,7 @@ def build_ui_login_form(
     hide_default_credentials_hint: bool = False,
     base_url: str = "",
 ) -> str:
-    # 椋炰功鐧诲綍鎸夐挳鏀逛负璧?jddg 缁熶竴璁よ瘉(澶嶇敤 LiteLLM 鍐呯疆 Generic OIDC SSO,鍚?PKCE)
+    # Route fallback login Feishu button through jddg Generic OIDC SSO (PKCE)
     feishu_login_url = f"{base_url.rstrip('/')}/sso/key/generate"
     banner_html: Final = (
         f"""
