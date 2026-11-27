@@ -271,6 +271,29 @@ def _sanitize_model_map_information_for_spend_logs(
     return sanitized
 
 
+_PASSTHROUGH_API_BASE_MODEL_LABELS: Final[tuple[tuple[str, str], ...]] = (
+    ("api.deepseek.com/v1/tools/search", "deepseek-tools-search"),
+    ("api.deepseek.com/v1/tools/fetch", "deepseek-tools-fetch"),
+)
+
+
+def _resolve_passthrough_display_model(
+    *,
+    call_type: object,
+    model_name: str,
+    model_group: str,
+    api_base: str,
+) -> tuple[str, str]:
+    """Give body-less pass-through tool routes a readable SpendLogs model label instead of 'unknown'."""
+    if call_type != "pass_through_endpoint" or model_name not in ("", "unknown"):
+        return model_name, model_group
+    lower_base = api_base.lower()
+    for needle, label in _PASSTHROUGH_API_BASE_MODEL_LABELS:
+        if needle in lower_base:
+            return label, model_group or label
+    return model_name, model_group
+
+
 _CUSTOMER_METADATA_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
 
 
@@ -1065,6 +1088,13 @@ def get_logging_payload(
     # Extract agent_id for A2A requests (set directly on model_call_details)
     agent_id: Final[str | None] = kwargs.get("agent_id") or metadata.get("agent_id")
 
+    display_model_name, display_model_group = _resolve_passthrough_display_model(
+        call_type=call_type,
+        model_name=model_name,
+        model_group=persisted_model_group,
+        api_base=_api_base,
+    )
+
     try:
         payload: Final[SpendLogsPayload] = SpendLogsPayload(
             request_id=str(id),
@@ -1076,7 +1106,7 @@ def get_logging_payload(
             completionStartTime=(
                 _ensure_datetime_utc(completion_start_time) if completion_start_time is not None else None
             ),
-            model=model_name,
+            model=display_model_name,
             user=metadata.get("user_api_key_user_id", "") or "",
             team_id=metadata.get("user_api_key_team_id", "") or "",
             organization_id=metadata.get("user_api_key_org_id") or "",
@@ -1089,7 +1119,7 @@ def get_logging_payload(
             request_tags=request_tags,
             end_user=end_user_id or "",
             api_base=_api_base,
-            model_group=persisted_model_group,
+            model_group=display_model_group,
             model_id=_model_id,
             mcp_namespaced_tool_name=mcp_namespaced_tool_name,
             agent_id=agent_id,

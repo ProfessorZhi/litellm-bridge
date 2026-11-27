@@ -8841,3 +8841,29 @@ def test_get_spend_logs_metadata_trims_model_map_nulls_and_openai_params():
         "output_cost_per_token": 0.0000012,
     }
     assert "supported_openai_params" in model_info["model_map_value"]
+
+
+def test_resolve_passthrough_display_model() -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _resolve_passthrough_display_model
+
+    assert _resolve_passthrough_display_model(
+        call_type="pass_through_endpoint",
+        model_name="unknown",
+        model_group="",
+        api_base="https://api.deepseek.com/v1/tools/search",
+    ) == ("deepseek-tools-search", "deepseek-tools-search")
+
+    assert _resolve_passthrough_display_model(
+        call_type="pass_through_endpoint",
+        model_name="unknown",
+        model_group="",
+        api_base="https://api.deepseek.com/v1/tools/fetch",
+    ) == ("deepseek-tools-fetch", "deepseek-tools-fetch")
+
+    # Non-passthrough or already-named model must remain untouched
+    assert _resolve_passthrough_display_model(
+        call_type="acompletion",
+        model_name="unknown",
+        model_group="",
+        api_base="https://api.deepseek.com/v1/tools/search",
+    ) == ("unknown", "")
