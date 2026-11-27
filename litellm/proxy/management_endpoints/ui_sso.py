@@ -3706,9 +3706,16 @@ class SSOAuthenticationHandler:
                     existing_user_alias=user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None,
                 )
 
-                await _user_meta_db(UserRepository(prisma_client)).update_many(
-                    where={"user_id": user_id}, data=update_data
-                )
+                # Preserve the email already stored in LiteLLM. A user may have
+                # changed their SSO email after their LiteLLM account was created;
+                # overwriting it would break existing records and reporting.
+                if getattr(user_info, "user_email", None):
+                    update_data.pop("user_email", None)
+
+                if update_data:
+                    await _user_meta_db(UserRepository(prisma_client)).update_many(
+                        where={"user_id": user_id}, data=update_data
+                    )
             else:
                 verbose_proxy_logger.info("user not in DB, inserting user into LiteLLM DB")
                 # user not in DB, insert User into LiteLLM DB

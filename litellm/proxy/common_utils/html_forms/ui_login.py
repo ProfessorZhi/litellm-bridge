@@ -16,16 +16,8 @@ def build_ui_login_form(
     hide_default_credentials_hint: bool = False,
     base_url: str = "",
 ) -> str:
-    feishu_app_id = os.getenv("FEISHU_APP_ID", "")
-    feishu_login_url = (
-        (
-            f"https://open.feishu.cn/open-apis/authen/v1/index"
-            f"?redirect_uri={base_url}sso/feishu/callback"
-            f"&app_id={feishu_app_id}"
-        )
-        if feishu_app_id
-        else ""
-    )
+    # 椋炰功鐧诲綍鎸夐挳鏀逛负璧?jddg 缁熶竴璁よ瘉(澶嶇敤 LiteLLM 鍐呯疆 Generic OIDC SSO,鍚?PKCE)
+    feishu_login_url = f"{base_url.rstrip('/')}/sso/key/generate"
     banner_html: Final = (
         f"""
         <div class="deprecation-banner">
