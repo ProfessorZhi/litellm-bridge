@@ -362,12 +362,23 @@ class AnthropicPassthroughLoggingHandler:
         )
         if reported_cost is not None and not custom_pricing:
             return reported_cost
+        _router_model_id = logging_obj.get_router_model_id()
+        if not (_router_model_id and _router_model_id in litellm.model_cost):
+            _hp = getattr(litellm_model_response, "_hidden_params", None)
+            if isinstance(_hp, dict) and isinstance(_hp.get("model_id"), str) and _hp["model_id"] in litellm.model_cost:
+                _router_model_id = _hp["model_id"]
+        _model_info_override = (
+            litellm.model_cost[_router_model_id]
+            if _router_model_id and _router_model_id in litellm.model_cost
+            else None
+        )
         return litellm.completion_cost(
             completion_response=litellm_model_response,
             model=model_for_cost,
             custom_llm_provider=custom_llm_provider,
-            custom_pricing=custom_pricing,
-            router_model_id=logging_obj.get_router_model_id(),
+            custom_pricing=custom_pricing or (_model_info_override is not None),
+            router_model_id=_router_model_id,
+            requested_model_info_override=_model_info_override,
         )
 
     @staticmethod
