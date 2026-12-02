@@ -138,9 +138,16 @@ def _estimate_messages_chars(messages: Any) -> int:
 
 
 def _make_context_length_exceeded_exception(message: str) -> Any:
-    """Build a ProxyException that serializes OpenAI standard code='context_length_exceeded'."""
+    """Build a ProxyException with HTTP 400 and OpenAI JSON error.code='context_length_exceeded'."""
     from litellm.proxy._types import ProxyException
-    return ProxyException(
+
+    class _ContextLengthExceededProxyException(ProxyException):
+        def to_dict(self) -> dict:
+            d = super().to_dict()
+            d["code"] = "context_length_exceeded"
+            return d
+
+    return _ContextLengthExceededProxyException(
         message=message,
         type="invalid_request_error",
         param=None,
