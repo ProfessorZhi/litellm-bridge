@@ -2766,7 +2766,16 @@ class Logging(LiteLLMLoggingBaseClass):
     def custom_pricing_for(self, result: object) -> bool:
         if self.spilled_over_ptu_for(result):
             return False
-        return use_custom_pricing_for_model(litellm_params=getattr(self, "litellm_params", None))
+        if use_custom_pricing_for_model(litellm_params=getattr(self, "litellm_params", None)):
+            return True
+        router_model_id: Final = self.get_router_model_id()
+        if router_model_id is not None and router_model_id in litellm.model_cost:
+            entry: Final = litellm.model_cost[router_model_id]
+            if isinstance(entry, Mapping) and any(
+                entry.get(key) is not None for key in _CUSTOM_PRICING_KEYS
+            ):
+                return True
+        return False
 
     def _prompt_for_cost_calculation(self) -> str:
         """
