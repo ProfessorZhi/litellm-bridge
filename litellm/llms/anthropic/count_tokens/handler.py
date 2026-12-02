@@ -123,7 +123,10 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
             raise
         except httpx.HTTPStatusError as e:
             # HTTP errors - preserve the actual status code
-            verbose_logger.error("HTTP error in CountTokens handler: %s", e)
+            if e.response.status_code in (404, 405, 501):
+                verbose_logger.debug("Upstream CountTokens unsupported (%s): %s", e.response.status_code, e)
+            else:
+                verbose_logger.error("HTTP error in CountTokens handler: %s", e)
             raise AnthropicError(
                 status_code=e.response.status_code,
                 message=e.response.text,
