@@ -352,12 +352,14 @@ class AnthropicPassthroughLoggingHandler:
         custom_pricing = use_custom_pricing_for_model(
             litellm_params=(logging_obj.litellm_params if hasattr(logging_obj, "litellm_params") else None)
         )
-        if not custom_pricing and router_model_id is not None and router_model_id in litellm.model_cost:
+        registered_override = None
+        if router_model_id is not None and router_model_id in litellm.model_cost:
             entry = litellm.model_cost[router_model_id]
             if isinstance(entry, dict) and (
                 entry.get("input_cost_per_token") is not None or entry.get("output_cost_per_token") is not None
             ):
                 custom_pricing = True
+                registered_override = entry
         reported_cost: Final = (
             response_cost_in_hidden_params(litellm_model_response)
             if isinstance(litellm_model_response, ModelResponse)
@@ -371,6 +373,7 @@ class AnthropicPassthroughLoggingHandler:
             custom_llm_provider=custom_llm_provider,
             custom_pricing=custom_pricing,
             router_model_id=router_model_id,
+            requested_model_info_override=registered_override,
         )
 
     @staticmethod

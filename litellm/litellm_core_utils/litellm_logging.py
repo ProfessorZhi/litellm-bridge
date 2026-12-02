@@ -2528,7 +2528,19 @@ class Logging(LiteLLMLoggingBaseClass):
                 "custom_pricing": custom_pricing,
                 "custom_cost_per_token": self.custom_cost_per_token if custom_pricing else None,
                 "custom_cost_per_second": self.custom_cost_per_second if custom_pricing else None,
-                "requested_model_info_override": self.custom_model_info if custom_pricing else None,
+                "requested_model_info_override": (
+                    self.custom_model_info
+                    if self.custom_model_info is not None
+                    else (
+                        litellm.model_cost.get(router_model_id)
+                        if router_model_id is not None
+                        and isinstance(litellm.model_cost.get(router_model_id), Mapping)
+                        and any(litellm.model_cost[router_model_id].get(k) is not None for k in _CUSTOM_PRICING_KEYS)
+                        else None
+                    )
+                )
+                if custom_pricing
+                else None,
                 "prompt": prompt,
                 "standard_built_in_tools_params": self.standard_built_in_tools_params,
                 "router_model_id": router_model_id,
