@@ -7650,6 +7650,14 @@ def use_custom_pricing_for_model(litellm_params: dict | None) -> bool:
             for key in matching_keys:
                 if model_info.get(key) is not None:
                     return True
+            for id_key in ("id", "original_model_id"):
+                reg_id = model_info.get(id_key)
+                if isinstance(reg_id, str) and reg_id in litellm.model_cost:
+                    entry = litellm.model_cost[reg_id]
+                    if isinstance(entry, Mapping) and any(
+                        entry.get(k) is not None for k in _CUSTOM_PRICING_KEYS
+                    ):
+                        return True
 
     return False
 
