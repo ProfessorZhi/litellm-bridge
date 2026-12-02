@@ -186,6 +186,36 @@ class AnthropicTokenCounter(BaseTokenCounter):
                     original_response=result,
                 )
         except (AnthropicError, AuthenticationError) as e:
+            if (
+                isinstance(e, AnthropicError)
+                and e.status_code in (404, 405, 501)
+                and (not api_base or "api.anthropic.com" not in str(api_base).lower())
+            ):
+                import json as _json
+                import litellm as _litellm
+                try:
+                    _msgs = [dict(m) for m in messages]
+                    if system:
+                        _sys_text = system if isinstance(system, str) else _json.dumps(system, ensure_ascii=False)
+                        _msgs = [{"role": "system", "content": _sys_text}] + _msgs
+                    _tools = None if tools is None else [dict(t) for t in tools]
+                    _est = int(_litellm.token_counter(model=model_to_use, messages=_msgs, tools=_tools))
+                except Exception:
+                    _raw = _json.dumps({"messages": list(messages), "system": system, "tools": tools}, ensure_ascii=False, default=str)
+                    _est = max(1, len(_raw) // 3)
+                verbose_logger.debug(
+                    "Anthropic CountTokens unsupported (%s) on %s; returning local fallback input_tokens=%d",
+                    e.status_code,
+                    api_base,
+                    _est,
+                )
+                return TokenCountResponse(
+                    total_tokens=_est,
+                    request_model=request_model,
+                    model_used=model_to_use,
+                    tokenizer_type="local_fallback",
+                    original_response={"input_tokens": _est},
+                )
             verbose_logger.warning("Anthropic CountTokens error: status=%s, message=%s", e.status_code, e.message)
             return TokenCountResponse(
                 total_tokens=0,

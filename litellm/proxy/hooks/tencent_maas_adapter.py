@@ -14,6 +14,8 @@ Controlled via env vars:
 
 from __future__ import annotations
 
+import logging
+
 import copy
 import json
 import os
@@ -650,7 +652,39 @@ def _extract_chunk_text_and_usage(chunk: Any) -> tuple[str, dict[str, Any] | Non
     return "", None
 
 
+class _BenignWarningNoiseFilter(logging.Filter):
+    """Drop repetitive benign WARNING lines from DeepSeek/router logs; never suppresses ERROR+."""
+
+    _SUPPRESS_SUBSTRINGS = (
+        "DeepSeek thinking mode: assistant message is missing `reasoning_content`",
+        "Dropping adaptive `thinking`/`output_config.effort` for model=",
+        "is shadowed by an existing model_name or model_group_alias",
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.WARNING:
+            return True
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        return not any(s in msg for s in self._SUPPRESS_SUBSTRINGS)
+
+
+def _install_warning_noise_filter() -> None:
+    if os.getenv("TENCENT_MAAS_QUIET_WARNINGS", "true").strip().lower() in ("0", "false", "no", "off"):
+        return
+    flt = _BenignWarningNoiseFilter()
+    for logger_name in ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy"):
+        lg = logging.getLogger(logger_name)
+        if not any(isinstance(f, _BenignWarningNoiseFilter) for f in lg.filters):
+            lg.addFilter(flt)
+
+
 class TencentMaaSAdapter(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        _install_warning_noise_filter()
     async def async_pre_call_hook(
         self,
         user_api_key_dict: Any,
