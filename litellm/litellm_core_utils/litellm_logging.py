@@ -2768,13 +2768,20 @@ class Logging(LiteLLMLoggingBaseClass):
             return False
         if use_custom_pricing_for_model(litellm_params=getattr(self, "litellm_params", None)):
             return True
+        candidates: list[str] = []
+        hp = getattr(result, "_hidden_params", None)
+        if isinstance(hp, Mapping) and isinstance(hp.get("model_id"), str):
+            candidates.append(hp["model_id"])
         router_model_id: Final = self.get_router_model_id()
-        if router_model_id is not None and router_model_id in litellm.model_cost:
-            entry: Final = litellm.model_cost[router_model_id]
-            if isinstance(entry, Mapping) and any(
-                entry.get(key) is not None for key in _CUSTOM_PRICING_KEYS
-            ):
-                return True
+        if isinstance(router_model_id, str) and router_model_id not in candidates:
+            candidates.append(router_model_id)
+        for cid in candidates:
+            if cid in litellm.model_cost:
+                entry = litellm.model_cost[cid]
+                if isinstance(entry, Mapping) and any(
+                    entry.get(key) is not None for key in _CUSTOM_PRICING_KEYS
+                ):
+                    return True
         return False
 
     def _prompt_for_cost_calculation(self) -> str:
