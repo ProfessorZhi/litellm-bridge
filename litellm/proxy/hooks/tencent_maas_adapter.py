@@ -94,28 +94,59 @@ def _clamp_token_limits(container: dict[str, Any], cap: int) -> bool:
 
 
 
+def _estimate_value_chars(val: Any, depth: int = 0) -> int:
+    if val is None or depth > 4:
+        return 0
+    if isinstance(val, str):
+        return len(val)
+    if isinstance(val, list):
+        total = 0
+        for item in val:
+            total += _estimate_value_chars(item, depth + 1)
+        return total
+    if isinstance(val, dict):
+        total = 0
+        for key in (
+            "text",
+            "content",
+            "output",
+            "arguments",
+            "thinking",
+            "reasoning_content",
+            "summary",
+            "encrypted_content",
+            "input_text",
+            "output_text",
+        ):
+            v = val.get(key)
+            if v is not None:
+                total += _estimate_value_chars(v, depth + 1)
+        fn = val.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+            total += len(fn["arguments"])
+        tcs = val.get("tool_calls")
+        if isinstance(tcs, list):
+            total += _estimate_value_chars(tcs, depth + 1)
+        return total
+    return 0
+
+
 def _estimate_messages_chars(messages: Any) -> int:
     if not isinstance(messages, list):
         return 0
-    total = 0
-    for m in messages:
-        if not isinstance(m, dict):
-            continue
-        c = m.get("content")
-        if isinstance(c, str):
-            total += len(c)
-        elif isinstance(c, list):
-            for part in c:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    total += len(part["text"])
-        tcs = m.get("tool_calls")
-        if isinstance(tcs, list):
-            for tc in tcs:
-                if isinstance(tc, dict):
-                    fn = tc.get("function")
-                    if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                        total += len(fn["arguments"])
-    return total
+    return _estimate_value_chars(messages, depth=0)
+
+
+def _make_context_length_exceeded_exception(message: str) -> Any:
+    """Build a ProxyException that serializes OpenAI standard code='context_length_exceeded'."""
+    from litellm.proxy._types import ProxyException
+    return ProxyException(
+        message=message,
+        type="invalid_request_error",
+        param=None,
+        code=400,
+        openai_code="context_length_exceeded",
+    )
 
 
 def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
@@ -134,7 +165,10 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
         if isinstance(raw_input, str):
             chars = len(raw_input)
         elif isinstance(raw_input, list):
-            chars = _estimate_messages_chars(raw_input) + sum(len(x) for x in raw_input if isinstance(x, str))
+            chars = _estimate_messages_chars(raw_input)
+    instructions = kwargs.get("instructions")
+    if isinstance(instructions, str):
+        chars += len(instructions)
     # Physical byte-size fast-fail (413001 guard) before hitting upstream
     max_bytes_raw = os.getenv("TENCENT_MAAS_MAX_BODY_BYTES", "12000000").strip()
     try:
@@ -142,17 +176,12 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
     except ValueError:
         max_body_bytes = 12_000_000
     if max_body_bytes > 0 and chars > max_body_bytes:
-        import litellm as _litellm
-        raise _litellm.ContextWindowExceededError(
-            message=(
-                f"Request body too large (~{chars / 1_000_000:.1f} MB > {max_body_bytes / 1_000_000:.1f} MB limit). "
-                "请求体过大，请减少附件/单次输入体积或使用 /compact 压缩会话。"
-            ),
-            model=str(kwargs.get("model") or ""),
-            llm_provider="openai",
+        raise _make_context_length_exceeded_exception(
+            f"Request body too large (~{chars / 1_000_000:.1f} MB > {max_body_bytes / 1_000_000:.1f} MB limit). "
+            "Please reduce attachment/input size or compact the conversation."
         )
-    # Fast path: < 2.8M chars cannot realistically exceed 1M tokens; skip tokenizer overhead
-    if chars < 2_800_000:
+    # Fast path: < 2.4M chars rarely exceeds 1M tokens; skip tokenizer overhead
+    if chars < 2_400_000:
         return
     try:
         import litellm
@@ -165,16 +194,10 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
     except Exception:
         toks = chars // 3
     if toks > max_input:
-        import litellm as _litellm
-        raise _litellm.ContextWindowExceededError(
-            message=(
-                f"This model's maximum context length is 1048576 tokens (estimated {toks} tokens). "
-                "输入上下文已超过腾讯云 1M 上限，请使用 /compact 压缩会话或新开会话。"
-            ),
-            model=str(kwargs.get("model") or ""),
-            llm_provider="openai",
+        raise _make_context_length_exceeded_exception(
+            f"This model's maximum context length is 1048576 tokens (estimated {toks} tokens). "
+            "Please compact the conversation or shorten the input."
         )
-
 
 def _is_tencent_maas(kwargs: Mapping[str, Any]) -> bool:
     api_base = _extract_api_base(kwargs).lower()
@@ -758,6 +781,38 @@ class TencentMaaSAdapter(CustomLogger):
             )
             return modified
         return None
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict,
+        original_exception: Exception,
+        user_api_key_dict: Any,
+        traceback_str: str | None = None,
+    ) -> Any:
+        if not _is_enabled():
+            return None
+        from litellm.proxy._types import ProxyException
+        if isinstance(original_exception, ProxyException):
+            return None
+        err_str = str(original_exception or "")
+        err_lower = err_str.lower()
+        is_maas_ctx = (
+            "400001" in err_str
+            and (
+                "exceed the model context limit" in err_lower
+                or "maximum context length" in err_lower
+                or "context_length_exceeded" in err_lower
+            )
+        ) or (
+            "413001" in err_str
+            or "request body too large" in err_lower
+        )
+        if not is_maas_ctx:
+            return None
+        return _make_context_length_exceeded_exception(
+            f"This model's maximum context length was exceeded ({err_str[:260]}). "
+            "Please compact the conversation or shorten the input."
+        )
 
     async def async_log_failure_event(
         self, kwargs: dict[str, Any], response_obj: Any, start_time: Any, end_time: Any
