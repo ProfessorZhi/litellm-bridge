@@ -20056,25 +20056,23 @@ def _queued_call_failure(e: Exception) -> ProxyException:
 @app.get("/fallback/login", tags=["experimental"], include_in_schema=False)
 async def fallback_login(request: Request):
     """
-    Create Proxy API Keys using Google Workspace SSO. Requires setting PROXY_BASE_URL in .env
-    PROXY_BASE_URL should be the your deployed proxy endpoint, e.g. PROXY_BASE_URL="https://litellm-production-7002.up.railway.app/"
-    Example:
+    Create Proxy API Keys using Google Workspace / Feishu jddg SSO.
+    Serve the customized HTML login page directly (200 OK) so external reverse proxies
+    mapping / -> /fallback/login and /ui/login -> / do not enter a redirect loop.
     """
-    from litellm.proxy.auth.ip_address_utils import IPAddressUtils
-    from litellm.proxy.discovery_endpoints.ui_discovery_endpoints import SSO_FALLBACK_COOKIE
+    from litellm.proxy.common_utils.html_forms.ui_login import build_ui_login_form
+    from litellm.proxy.discovery_endpoints.ui_discovery_endpoints import should_hide_default_credentials_hint
 
-    login_page: Final = RedirectResponse(
-        url=get_custom_url(str(request.base_url)).rstrip("/") + "/ui/login", status_code=303
+    hide_default_credentials_hint: Final = should_hide_default_credentials_hint(general_settings)
+    base_url = get_custom_url(str(request.base_url))
+    return HTMLResponse(
+        content=build_ui_login_form(
+            show_deprecation_banner=False,
+            hide_default_credentials_hint=hide_default_credentials_hint,
+            base_url=base_url,
+        ),
+        status_code=200,
     )
-    login_page.set_cookie(
-        key=SSO_FALLBACK_COOKIE,
-        value="1",
-        max_age=600,
-        httponly=True,
-        samesite="lax",
-        secure=IPAddressUtils.is_request_https(request),
-    )
-    return login_page
 
 
 @router.post("/login", include_in_schema=False)  # hidden since this is a helper for UI sso login
