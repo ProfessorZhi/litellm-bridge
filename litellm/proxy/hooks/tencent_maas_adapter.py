@@ -66,7 +66,7 @@ def _extract_api_base(kwargs: Mapping[str, Any]) -> str:
 
 
 def _max_completion_tokens_cap(kwargs: Mapping[str, Any]) -> int:
-    env_raw = os.getenv("TENCENT_MAAS_MAX_COMPLETION_TOKENS", "16384").strip()
+    env_raw = os.getenv("TENCENT_MAAS_MAX_COMPLETION_TOKENS", "0").strip()
     try:
         cap = int(env_raw)
     except ValueError:
@@ -345,18 +345,7 @@ def sanitize_tools(tools: Any) -> Any:
         ttype = str(tool.get("type") or "").lower()
         if any(ttype == p or ttype.startswith(p) for p in _UNSUPPORTED_NON_OPENAI_TOOL_PREFIXES):
             continue
-        t = dict(tool)
-        if t.get("type") == "function":
-            t.pop("strict", None)
-            if isinstance(t.get("parameters"), dict):
-                t["parameters"] = _strip_schema_meta(t["parameters"])
-            if isinstance(t.get("function"), dict):
-                fn = dict(t["function"])
-                fn.pop("strict", None)
-                if "parameters" in fn and isinstance(fn["parameters"], dict):
-                    fn["parameters"] = _strip_schema_meta(fn["parameters"])
-                t["function"] = fn
-        cleaned.append(t)
+        cleaned.append(tool)
     return cleaned
 
 
@@ -439,6 +428,12 @@ def _sanitize_content_value(content: Any) -> Any:
 
 
 def sanitize_messages(messages: Any) -> Any:
+    """Minimal message sanitizer for Tencent MaaS:
+    - Hoist media from role='tool' messages into trailing user visual blocks so images are never stringified.
+    - Drop empty unsigned thinking blocks.
+    Tencent MaaS natively supports role='developer', tool image blocks, and standard OpenAI fields,
+    so we no longer strip keys, merge messages, or json.dumps() tool content.
+    """
     if not isinstance(messages, list):
         return messages
 
@@ -454,60 +449,15 @@ def sanitize_messages(messages: Any) -> Any:
     for raw in messages:
         if not isinstance(raw, dict):
             continue
-        role = raw.get("role", "")
-        if role == "developer":
-            role = "system"
-
-        if role == "system":
-            msg = {k: raw[k] for k in raw if k in _SYSTEM_ALLOWED_KEYS}
-            msg["role"] = "system"
-            msg["content"] = _sanitize_content_value(msg.get("content"))
-        elif role == "user":
-            msg = {k: raw[k] for k in raw if k in _USER_ALLOWED_KEYS}
-            msg["role"] = "user"
-            msg["content"] = _sanitize_content_value(msg.get("content"))
-        elif role == "assistant":
-            msg = {k: raw[k] for k in raw if k in _ASSISTANT_ALLOWED_KEYS}
-            msg["role"] = "assistant"
-            if "tool_calls" in msg:
-                tcs = _sanitize_tool_calls(msg["tool_calls"])
-                if tcs:
-                    msg["tool_calls"] = tcs
-                else:
-                    msg.pop("tool_calls", None)
-            msg["content"] = _sanitize_content_value(msg.get("content"))
-        elif role == "tool":
-            msg = {k: raw[k] for k in raw if k in _TOOL_ALLOWED_KEYS}
-            msg["role"] = "tool"
-            content = msg.get("content")
-            if content is None or (isinstance(content, list) and not content):
-                msg["content"] = ""
-            elif not isinstance(content, str):
-                msg["content"] = json.dumps(content, ensure_ascii=False)
-        else:
-            msg = dict(raw)
-
-        # Merge consecutive plain assistant or plain user text messages
-        if (
-            cleaned
-            and cleaned[-1].get("role") == msg.get("role")
-            and msg.get("role") in ("assistant", "user")
-            and "tool_calls" not in cleaned[-1]
-            and "tool_calls" not in msg
-            and isinstance(cleaned[-1].get("content"), str)
-            and isinstance(msg.get("content"), str)
-        ):
-            prev_text = cleaned[-1]["content"]
-            curr_text = msg["content"]
-            if prev_text and curr_text:
-                cleaned[-1]["content"] = f"{prev_text}\n\n{curr_text}"
-            else:
-                cleaned[-1]["content"] = prev_text or curr_text
-            if msg.get("reasoning_content") and not cleaned[-1].get("reasoning_content"):
-                cleaned[-1]["reasoning_content"] = msg["reasoning_content"]
-        else:
-            cleaned.append(msg)
-
+        content = raw.get("content")
+        if isinstance(content, list):
+            new_content = _sanitize_content_value(content)
+            if new_content is not content:
+                msg = dict(raw)
+                msg["content"] = new_content
+                cleaned.append(msg)
+                continue
+        cleaned.append(raw)
     return cleaned
 
 
