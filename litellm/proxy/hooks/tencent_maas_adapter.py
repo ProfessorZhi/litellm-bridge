@@ -442,6 +442,14 @@ def sanitize_messages(messages: Any) -> Any:
     if not isinstance(messages, list):
         return messages
 
+    try:
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            hoist_images_from_tool_messages,
+        )
+        messages = hoist_images_from_tool_messages(messages)
+    except Exception:
+        pass
+
     cleaned: list[dict[str, Any]] = []
     for raw in messages:
         if not isinstance(raw, dict):
