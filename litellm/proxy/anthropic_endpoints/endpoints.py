@@ -245,12 +245,13 @@ async def anthropic_response(
         )
         return JSONResponse(status_code=e.status_code, content=body)
     except Exception as raised:
-        answered: Final = with_answered_status(raised)
-        await proxy_logging_obj.post_call_failure_hook(
+        raw_answered: Final = with_answered_status(raised)
+        hook_override: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
-            original_exception=answered,
+            original_exception=raw_answered,
             request_data=base_llm_response_processor.data,
         )
+        answered: Final = hook_override if hook_override is not None else raw_answered
         log_llm_api_exception(answered, base_llm_response_processor.litellm_call_id)
 
         if isinstance(answered, ProxyException):

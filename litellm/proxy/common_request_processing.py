@@ -1961,7 +1961,7 @@ async def _sanitized_late_failure(
         return exc
     try:
         replacement: Final = await on_late_failure(exc)
-    except HTTPException as raised_replacement:
+    except (HTTPException, ProxyException) as raised_replacement:
         return raised_replacement
     except Exception as hook_failure:  # noqa: BLE001  # a broken callback must not replace the real error
         verbose_proxy_logger.exception("post_call_failure_hook raised while reporting a late failure: %s", hook_failure)

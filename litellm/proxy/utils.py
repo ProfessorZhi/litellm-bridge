@@ -4574,9 +4574,9 @@ class ProxyLogging:
                     original_exception=run.response,
                     traceback_str=redacted_traceback_str,
                 )
-                if isinstance(hook_result, HTTPException):
+                if isinstance(hook_result, (HTTPException, ProxyException)):
                     run.keep_first(hook_result)
-            except HTTPException as e:
+            except (HTTPException, ProxyException) as e:
                 run.keep_first(e)
             except Exception as e:
                 verbose_proxy_logger.exception("[Non-Blocking] Error in async_post_call_failure_hook callback: %s", e)
