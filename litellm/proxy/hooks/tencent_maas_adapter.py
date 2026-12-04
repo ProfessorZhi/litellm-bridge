@@ -835,10 +835,15 @@ class TencentMaaSAdapter(CustomLogger):
         from litellm.proxy._types import ProxyException
         if isinstance(original_exception, ProxyException):
             return None
+        err_code = str(getattr(original_exception, "code", "") or "")
         err_str = str(original_exception or "")
         err_lower = err_str.lower()
         is_maas_ctx = (
-            "400001" in err_str
+            (
+                "400001" in err_str
+                or "400001" in err_code
+                or "exceed the model context limit" in err_lower
+            )
             and (
                 "exceed the model context limit" in err_lower
                 or "maximum context length" in err_lower
@@ -846,6 +851,7 @@ class TencentMaaSAdapter(CustomLogger):
             )
         ) or (
             "413001" in err_str
+            or "413001" in err_code
             or "request body too large" in err_lower
         )
         if not is_maas_ctx:
