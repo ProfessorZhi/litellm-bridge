@@ -129,7 +129,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["max_completion_tokens"], 16384)
 
         exc = _make_context_length_exceeded_exception("prompt too long")
-        self.assertEqual(exc.status_code, 400)
+        self.assertEqual(str(exc.code), "400")
         self.assertEqual(exc.to_dict()["error"]["type"], "context_length_exceeded")
 
     # 5. UI bundle integrity
