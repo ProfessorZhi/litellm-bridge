@@ -1,7 +1,8 @@
-# Fork custom-feature regression suite.
+# Fork custom-feature behavioral regression suite.
 # Uses stdlib unittest so it runs both under pytest (CI) and directly inside
 # the slim Chainguard runtime image via `python3 -m unittest`.
 
+import inspect
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -18,6 +19,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
 
 
 class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
+    # 1. Key & Budget delegation ceiling + self-serve policy
     def test_ui_session_unlimited_user_not_capped_at_playground_dollar(self) -> None:
         caller = UserAPIKeyAuth(
             user_role=LitellmUserRoles.INTERNAL_USER,
@@ -69,20 +71,71 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
     def test_self_serve_budget_policy_ceiling_supported(self) -> None:
         self.assertEqual(resolve_self_serve_budget_policy({"self_serve_budget_policy": "ceiling"}), "ceiling")
 
-    def test_feishu_sso_and_login_form_present(self) -> None:
-        import litellm.proxy.common_utils.html_forms.ui_login as ui_login
+    # 2. Feishu SSO & Login UI + uncapped user/team hierarchy
+    def test_feishu_sso_login_page_and_error_rendering(self) -> None:
+        from litellm.proxy.common_utils.html_forms.ui_login import build_ui_login_form
         import litellm.proxy.management_endpoints.ui_sso as ui_sso
 
-        self.assertTrue(len(dir(ui_login)) > 0)
+        html_out = build_ui_login_form(base_url="https://gw.example.com", error_message="用户名或密码错误")
+        self.assertIn("/sso/key/generate", html_out)
+        self.assertIn("用户名或密码错误", html_out)
+        self.assertIn("飞书", html_out)
         self.assertTrue(any(hasattr(ui_sso, a) for a in ("router", "sso_callback", "generic_sso_login")))
 
-    def test_tencent_maas_adapter_present(self) -> None:
-        from litellm.proxy.hooks.tencent_maas_adapter import tencent_maas_adapter
+    def test_sso_and_customer_hierarchy_uncapped(self) -> None:
+        from litellm.proxy.management_helpers import customer_hierarchy
+        from litellm.repositories.user_repository import UserRepository
+
+        self.assertGreaterEqual(customer_hierarchy.FREE_ORGANIZATION_LIMIT, 1_000_000)
+        self.assertGreaterEqual(customer_hierarchy.FREE_TEAMS_PER_ORGANIZATION_LIMIT, 1_000_000)
+        self.assertGreaterEqual(customer_hierarchy.FREE_MEMBERS_PER_TEAM_LIMIT, 1_000_000)
+
+        src = inspect.getsource(UserRepository)
+        self.assertNotIn(">= 5", src)
+
+    # 3. SpendLogs deepseek tools pass-through route labeling
+    def test_spend_logs_deepseek_tools_passthrough_label(self) -> None:
+        from litellm.proxy.spend_tracking.legacy_spend_log_rows import _resolve_passthrough_display_model
+
+        m1, g1 = _resolve_passthrough_display_model(
+            call_type="pass_through_endpoint",
+            model_name="unknown",
+            model_group="",
+            api_base="https://api.deepseek.com/v1/tools/search",
+        )
+        self.assertEqual((m1, g1), ("deepseek-tools-search", "deepseek-tools-search"))
+
+        m2, g2 = _resolve_passthrough_display_model(
+            call_type="pass_through_endpoint",
+            model_name="",
+            model_group="",
+            api_base="https://api.deepseek.com/v1/tools/fetch",
+        )
+        self.assertEqual((m2, g2), ("deepseek-tools-fetch", "deepseek-tools-fetch"))
+
+    # 4. Tencent MaaS adapter behavioral guards
+    def test_tencent_maas_adapter_guards(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            _clamp_token_limits,
+            _make_context_length_exceeded_exception,
+            tencent_maas_adapter,
+        )
 
         self.assertIsNotNone(tencent_maas_adapter)
+        payload = {"max_tokens": 999999, "max_completion_tokens": 999999}
+        changed = _clamp_token_limits(payload, 16384)
+        self.assertTrue(changed)
+        self.assertEqual(payload["max_tokens"], 16384)
+        self.assertEqual(payload["max_completion_tokens"], 16384)
 
+        exc = _make_context_length_exceeded_exception("prompt too long")
+        self.assertEqual(exc.status_code, 400)
+        self.assertEqual(exc.to_dict()["error"]["type"], "context_length_exceeded")
+
+    # 5. UI bundle integrity
     def test_ui_bundle_has_no_conflict_markers(self) -> None:
         import litellm
+
         out_dir = Path(litellm.__file__).resolve().parent / "proxy" / "_experimental" / "out"
         if not out_dir.exists():
             self.skipTest("UI out bundle not present")
