@@ -1,0 +1,21 @@
+name: Fork Customizations Regression
+
+on:
+  push:
+    branches:
+      - "merge/**"
+      - "latest/**"
+  pull_request:
+    branches:
+      - "merge/**"
+      - "latest/**"
+
+jobs:
+  fork-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv python install 3.13
+      - run: uv sync --frozen --group dev || uv pip install pytest fastapi pydantic
+      - run: uv run pytest -v tests/fork/test_fork_customizations.py
