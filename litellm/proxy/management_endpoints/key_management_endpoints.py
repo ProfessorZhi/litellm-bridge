@@ -1409,7 +1409,7 @@ def _enforce_budget_delegation_ceiling(
         )
     delegation_ceiling: Final = (
         user_api_key_dict.user_max_budget
-        if is_ui_session_token and user_api_key_dict.user_max_budget is not None
+        if is_ui_session_token
         else user_api_key_dict.max_budget
         if user_api_key_dict.max_budget is not None
         else (team_table.max_budget if user_api_key_dict.is_session_token and team_table is not None else None)
