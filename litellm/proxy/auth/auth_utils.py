@@ -2255,6 +2255,7 @@ def has_user_setup_sso() -> bool:
     microsoft_client_id: Final = os.getenv("MICROSOFT_CLIENT_ID", None)
     google_client_id: Final = os.getenv("GOOGLE_CLIENT_ID", None)
     generic_client_id: Final = os.getenv("GENERIC_CLIENT_ID", None)
+    feishu_app_id: Final = os.getenv("FEISHU_APP_ID", None)
     saml_idp_metadata_url: Final = os.getenv("SAML_IDP_METADATA_URL", None)
     saml_idp_metadata_xml: Final = os.getenv("SAML_IDP_METADATA_XML", None)
 
@@ -2262,6 +2263,7 @@ def has_user_setup_sso() -> bool:
         microsoft_client_id is not None
         or google_client_id is not None
         or generic_client_id is not None
+        or bool(feishu_app_id)
         or bool(saml_idp_metadata_url)
         or bool(saml_idp_metadata_xml)
     )

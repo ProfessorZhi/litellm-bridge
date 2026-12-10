@@ -20268,8 +20268,8 @@ async def login(request: Request):
     from litellm.proxy.utils import get_custom_url
 
     form: Final = await request.form()
-    username: Final = str(form.get("username"))
-    password: Final = str(form.get("password"))
+    username: Final = str(form.get("username") or "")
+    password: Final = str(form.get("password") or "")
 
     # Authenticate user and get login result
     try:
@@ -20282,6 +20282,20 @@ async def login(request: Request):
             general_settings=general_settings,
         )
     except ProxyException as exc:
+        if int(exc.code) == status.HTTP_401_UNAUTHORIZED:
+            from litellm.proxy.common_utils.html_forms.ui_login import build_ui_login_form
+
+            hide_default_credentials_hint: Final = should_hide_default_credentials_hint(general_settings)
+            return HTMLResponse(
+                content=build_ui_login_form(
+                    show_deprecation_banner=False,
+                    hide_default_credentials_hint=hide_default_credentials_hint,
+                    base_url=str(request.base_url),
+                    error_message="账号或密码错误，请检查后重试（内部员工请优先点击下方「通过飞书登录」）。",
+                    prefill_username=username,
+                ),
+                status_code=status.HTTP_401_UNAUTHORIZED,
+            )
         if int(exc.code) != status.HTTP_429_TOO_MANY_REQUESTS:
             raise
         retry_after: Final = exc.headers.get("Retry-After", "30")
@@ -20427,6 +20441,18 @@ async def login_v2(request: Request):
         set_session_token_cookie(json_response, request, jwt_token)
         return json_response
     except Exception as e:
+        if isinstance(e, ProxyException) and int(e.code) == status.HTTP_401_UNAUTHORIZED:
+            return JSONResponse(
+                content={
+                    "error": {
+                        "message": "账号或密码错误，请检查后重试（内部员工请优先点击下方「通过飞书登录」）。",
+                        "type": e.type or "auth_error",
+                        "param": e.param or "invalid_credentials",
+                        "code": str(e.code),
+                    }
+                },
+                status_code=status.HTTP_401_UNAUTHORIZED,
+            )
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.login_v2(): Exception occurred - %s", e)
         if isinstance(e, ProxyException):
             raise e
