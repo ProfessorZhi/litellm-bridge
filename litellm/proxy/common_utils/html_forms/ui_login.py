@@ -15,9 +15,19 @@ def build_ui_login_form(
     show_deprecation_banner: bool = False,
     hide_default_credentials_hint: bool = False,
     base_url: str = "",
+    error_message: str = "",
+    prefill_username: str = "",
 ) -> str:
+    import html
+
     # Route fallback login Feishu button through jddg Generic OIDC SSO (PKCE)
     feishu_login_url = f"{base_url.rstrip('/')}/sso/key/generate"
+    error_html: Final = (
+        f'<div class="error-banner" role="alert">{html.escape(error_message)}</div>'
+        if error_message
+        else ""
+    )
+    escaped_username: Final = html.escape(prefill_username, quote=True)
     banner_html: Final = (
         f"""
         <div class="deprecation-banner">
@@ -316,6 +326,17 @@ def build_ui_login_form(
             line-height: 1.5;
         }}
 
+        .error-banner {{
+            background-color: #fef2f2;
+            border: 1px solid #f87171;
+            color: #991b1b;
+            padding: 12px 14px;
+            border-radius: 6px;
+            margin-bottom: 18px;
+            font-size: 14px;
+            line-height: 1.5;
+        }}
+
         .deprecation-banner a {{
             color: #991b1b;
             font-weight: 600;
@@ -333,8 +354,9 @@ def build_ui_login_form(
         </div>
         <h2>Login</h2>
         {info_box_html}
+        {error_html}
         <label for="username">Username<span class="required">*</span></label>
-        <input type="text" id="username" name="username" required placeholder="Enter your username" autocomplete="username">
+        <input type="text" id="username" name="username" required placeholder="Enter your username" autocomplete="username" value="{escaped_username}">
         
         <label for="password">Password<span class="required">*</span></label>
         <input type="password" id="password" name="password" required placeholder="Enter your password" autocomplete="current-password">
