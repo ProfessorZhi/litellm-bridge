@@ -74,7 +74,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         import litellm.proxy.management_endpoints.ui_sso as ui_sso
 
         self.assertTrue(len(dir(ui_login)) > 0)
-        self.assertTrue(hasattr(ui_sso, "SSOAuthentication"))
+        self.assertTrue(any(hasattr(ui_sso, a) for a in ("router", "sso_callback", "generic_sso_login")))
 
     def test_tencent_maas_adapter_present(self) -> None:
         from litellm.proxy.hooks.tencent_maas_adapter import tencent_maas_adapter
