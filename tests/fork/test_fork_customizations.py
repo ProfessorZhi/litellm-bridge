@@ -144,3 +144,41 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         content = index_html.read_text(encoding="utf-8", errors="ignore")
         for marker in ("<<<<<<<", ">>>>>>>"):
             self.assertNotIn(marker, content)
+
+    def test_codex_browser_complete_guard_injects_on_domestic_responses(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import _guard_codex_browser_complete
+
+        data = {
+            "model": "deepseek/deepseek-v4-pro",
+            "instructions": "Emit ::browser-complete{title=\"...\"} as standalone commentary.",
+            "litellm_metadata": {"user_agent": "Codex Desktop/0.174.0-alpha.17"},
+        }
+        changed = _guard_codex_browser_complete(data, "aresponses")
+        self.assertTrue(changed)
+        self.assertIn("[Gateway Compatibility Override]", data["instructions"])
+
+    def test_codex_browser_complete_guard_skips_openai_models(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import _guard_codex_browser_complete
+
+        orig = "Emit ::browser-complete{title=\"...\"} as standalone commentary."
+        data = {
+            "model": "openai/gpt-6-luna",
+            "instructions": orig,
+            "litellm_metadata": {"user_agent": "Codex Desktop/0.174.0-alpha.17"},
+        }
+        changed = _guard_codex_browser_complete(data, "aresponses")
+        self.assertFalse(changed)
+        self.assertEqual(data["instructions"], orig)
+
+    def test_codex_browser_complete_guard_skips_normal_deepseek(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import _guard_codex_browser_complete
+
+        orig = "You are a helpful coding assistant."
+        data = {
+            "model": "deepseek/deepseek-v4-pro",
+            "instructions": orig,
+            "litellm_metadata": {"user_agent": "Codex Desktop/0.174.0-alpha.17"},
+        }
+        changed = _guard_codex_browser_complete(data, "aresponses")
+        self.assertFalse(changed)
+        self.assertEqual(data["instructions"], orig)

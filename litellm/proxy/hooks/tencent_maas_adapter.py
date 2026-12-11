@@ -639,6 +639,71 @@ def _install_warning_noise_filter() -> None:
             lg.addFilter(flt)
 
 
+
+_CODEX_BROWSER_COMPLETE_OVERRIDE = (
+    "\n\n[Gateway Compatibility Override] This backend does not support multi-phase "
+    "commentary messages. You MUST NOT output a standalone '::browser-complete{...}' "
+    "message and stop. Directly output the complete final answer to the user in plain text."
+)
+
+
+def _extract_user_agent(data: Mapping[str, Any]) -> str:
+    for key in ("litellm_metadata", "metadata"):
+        meta = data.get(key)
+        if isinstance(meta, Mapping):
+            ua = meta.get("user_agent")
+            if isinstance(ua, str) and ua:
+                return ua
+            headers = meta.get("headers")
+            if isinstance(headers, Mapping):
+                hua = headers.get("user-agent") or headers.get("User-Agent")
+                if isinstance(hua, str) and hua:
+                    return hua
+    return ""
+
+
+def _guard_codex_browser_complete(data: dict[str, Any], call_type: str) -> bool:
+    # Prevent Codex Desktop + domestic Chat-backed models from stopping on standalone
+    # `::browser-complete{...}` commentary directives without outputting final_answer.
+    if str(call_type or "").lower() != "aresponses":
+        return False
+    if not _is_domestic_non_openai(data):
+        return False
+
+    ua = _extract_user_agent(data).lower()
+    instr = data.get("instructions")
+    has_marker = isinstance(instr, str) and "::browser-complete" in instr
+    inp = data.get("input")
+    target_sys_msg = None
+    if isinstance(inp, list):
+        for item in inp:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").lower()
+            if role in ("system", "developer"):
+                content = item.get("content")
+                if isinstance(content, str) and "::browser-complete" in content:
+                    has_marker = True
+                    target_sys_msg = item
+    if not has_marker:
+        return False
+    if ua and "codex" not in ua:
+        return False
+
+    if isinstance(instr, str) and "::browser-complete" in instr:
+        if "[Gateway Compatibility Override]" not in instr:
+            data["instructions"] = instr + _CODEX_BROWSER_COMPLETE_OVERRIDE
+            return True
+        return False
+
+    if target_sys_msg is not None:
+        c = target_sys_msg.get("content") or ""
+        if "[Gateway Compatibility Override]" not in c:
+            target_sys_msg["content"] = c + _CODEX_BROWSER_COMPLETE_OVERRIDE
+            return True
+    return False
+
+
 class TencentMaaSAdapter(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -655,6 +720,7 @@ class TencentMaaSAdapter(CustomLogger):
         _rewrite_anthropic_openai_alias(data, call_type)
         _ensure_json_keyword_if_needed(data)
         _rewrite_codex_compaction_input(data)
+        _guard_codex_browser_complete(data, call_type)
         if _is_domestic_non_openai(data):
             _strip_unsupported_params(data, _DOMESTIC_UNSUPPORTED_PARAMS)
         if _is_sol_or_basispoints(data) and str(call_type or "").lower().startswith("anthropic_messages"):
