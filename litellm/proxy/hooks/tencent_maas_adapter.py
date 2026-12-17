@@ -87,12 +87,85 @@ def _clamp_token_limits(container: dict[str, Any], cap: int) -> bool:
     if cap <= 0:
         return False
     changed = False
-    for key in ("max_completion_tokens", "max_tokens"):
+    for key in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
         val = container.get(key)
         if isinstance(val, int) and val > cap:
             container[key] = cap
             changed = True
     return changed
+
+
+def _estimate_request_chars(kwargs: Mapping[str, Any]) -> int:
+    chars = _estimate_messages_chars(kwargs.get("messages"))
+    raw_input = kwargs.get("input")
+    if chars == 0 and raw_input is not None:
+        if isinstance(raw_input, str):
+            chars = len(raw_input)
+        elif isinstance(raw_input, list):
+            chars = _estimate_messages_chars(raw_input)
+    for field in ("instructions", "system"):
+        val = kwargs.get(field)
+        if isinstance(val, str):
+            chars += len(val)
+        elif isinstance(val, list):
+            chars += _estimate_value_chars(val, depth=0)
+    return chars
+
+
+def _estimate_input_tokens(kwargs: Mapping[str, Any], chars: int) -> int:
+    messages = kwargs.get("messages")
+    raw_input = kwargs.get("input")
+    try:
+        import litellm
+
+        if isinstance(messages, list) and messages:
+            return int(litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), messages=messages))
+        if isinstance(raw_input, str):
+            return int(litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), text=raw_input))
+    except Exception:
+        pass
+    return chars // 3
+
+
+def _clamp_dynamic_output_headroom(container: dict[str, Any], root_kwargs: Mapping[str, Any]) -> bool:
+    try:
+        ctx_window = int(os.getenv("TENCENT_MAAS_CONTEXT_WINDOW", "1048576").strip())
+    except ValueError:
+        ctx_window = 1048576
+    if ctx_window <= 0:
+        return False
+
+    try:
+        margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "16384").strip())
+    except ValueError:
+        margin = 16384
+    try:
+        min_output = int(os.getenv("TENCENT_MAAS_MIN_OUTPUT_TOKENS", "4096").strip())
+    except ValueError:
+        min_output = 4096
+
+    requested_keys = ("max_completion_tokens", "max_tokens", "max_output_tokens")
+    max_requested = max(
+        (val for k in requested_keys if isinstance((val := container.get(k)), int) and val > 0),
+        default=0,
+    )
+    if max_requested <= 0:
+        return False
+
+    budget = ctx_window - max(margin, 0)
+    if budget <= min_output:
+        return False
+
+    chars = _estimate_request_chars(root_kwargs)
+    if (chars // 2) + max_requested <= budget:
+        return False
+
+    est_input = _estimate_input_tokens(root_kwargs, chars)
+    available = max(min_output, budget - est_input)
+    if max_requested <= available:
+        return False
+
+    return _clamp_token_limits(container, available)
 
 
 
@@ -345,6 +418,51 @@ def _rewrite_deepseek_default_search_alias(
             )
     except Exception:
         pass
+
+
+def _rewrite_responses_openai_alias(
+    data: dict[str, Any], call_type: str, user_api_key_dict: Any = None
+) -> bool:
+    if os.getenv("TENCENT_MAAS_RESPONSES_AUTO_ROUTE", "true").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    ct = str(call_type or "").lower()
+    if ct not in ("aresponses", "responses", "calltypes.aresponses", "calltypes.responses"):
+        return False
+    model = data.get("model")
+    if not isinstance(model, str):
+        return False
+    lower = model.lower()
+    if "deepseek" not in lower or not lower.endswith("-openai"):
+        return False
+
+    shared_fallback = os.getenv("TENCENT_MAAS_DEEPSEEK_RESPONSES_MODEL", "deepseek-v4-flash-responses").strip()
+    candidates = [model[:-7] + "-responses"]
+    if shared_fallback and shared_fallback not in candidates:
+        candidates.append(shared_fallback)
+
+    try:
+        from litellm.proxy import proxy_server
+
+        router = getattr(proxy_server, "llm_router", None)
+        model_names = getattr(router, "model_names", None) or ()
+        allowed = getattr(user_api_key_dict, "models", None)
+        restricted = isinstance(allowed, (list, tuple, set)) and len(allowed) > 0 and "all-proxy-models" not in allowed
+
+        for candidate in candidates:
+            if candidate not in model_names:
+                continue
+            if restricted and candidate not in allowed:
+                continue
+            data["model"] = candidate
+            verbose_proxy_logger.debug(
+                "[tencent_maas_adapter] rewrote responses model %s -> %s",
+                model,
+                candidate,
+            )
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _rewrite_anthropic_openai_alias(data: dict[str, Any], call_type: str) -> None:
@@ -779,6 +897,7 @@ class TencentMaaSAdapter(CustomLogger):
         if not _is_enabled():
             return data
         _rewrite_anthropic_openai_alias(data, call_type)
+        _rewrite_responses_openai_alias(data, call_type, user_api_key_dict)
         _rewrite_deepseek_default_search_alias(data, call_type, user_api_key_dict)
         _ensure_json_keyword_if_needed(data)
         _rewrite_codex_compaction_input(data)
@@ -865,6 +984,8 @@ class TencentMaaSAdapter(CustomLogger):
             cap = _max_completion_tokens_cap(modified)
             if _clamp_token_limits(modified, cap):
                 changed = True
+            if _clamp_dynamic_output_headroom(modified, modified):
+                changed = True
             if "messages" in modified and isinstance(modified["messages"], list):
                 modified["messages"] = sanitize_messages(copy.deepcopy(modified["messages"]))
                 changed = True
@@ -896,6 +1017,8 @@ class TencentMaaSAdapter(CustomLogger):
             if is_sol and _normalize_basispoints_tool_choice(opt_copy):
                 opt_changed = True
             if is_maas and _clamp_token_limits(opt_copy, cap):
+                opt_changed = True
+            if is_maas and _clamp_dynamic_output_headroom(opt_copy, modified):
                 opt_changed = True
             if opt_changed:
                 modified["optional_params"] = opt_copy

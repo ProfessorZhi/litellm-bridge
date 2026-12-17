@@ -288,3 +288,71 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         pkg_root = Path(litellm.__file__).resolve().parent
         tc_src = (pkg_root / "llms" / "anthropic" / "count_tokens" / "token_counter.py").read_text(encoding="utf-8")
         self.assertIn("(404, 405, 501)", tc_src)
+
+    # 10. Auto-route DeepSeek -openai aliases to responses pool only on /v1/responses
+    def test_responses_openai_alias_auto_routing(self) -> None:
+        from types import SimpleNamespace
+        from litellm.proxy import proxy_server
+        from litellm.proxy.hooks.tencent_maas_adapter import _rewrite_responses_openai_alias
+
+        fake_router = SimpleNamespace(
+            model_names=["deepseek-v4-flash-openai", "deepseek-v4-pro-openai", "deepseek-v4-flash-responses"]
+        )
+        all_key = SimpleNamespace(models=["all-proxy-models"])
+        restricted_key = SimpleNamespace(models=["deepseek-v4-flash-openai"])
+
+        with patch.object(proxy_server, "llm_router", fake_router):
+            # Rewrites exact -openai -> -responses on aresponses
+            d1 = {"model": "deepseek-v4-flash-openai"}
+            self.assertTrue(_rewrite_responses_openai_alias(d1, "aresponses", all_key))
+            self.assertEqual(d1["model"], "deepseek-v4-flash-responses")
+
+            # Falls back to shared deepseek-v4-flash-responses for pro-openai on aresponses
+            d2 = {"model": "deepseek-v4-pro-openai"}
+            self.assertTrue(_rewrite_responses_openai_alias(d2, "aresponses", all_key))
+            self.assertEqual(d2["model"], "deepseek-v4-flash-responses")
+
+            # Never rewrites /v1/chat/completions (WorkBuddy Chat stays untouched)
+            d3 = {"model": "deepseek-v4-flash-openai"}
+            self.assertFalse(_rewrite_responses_openai_alias(d3, "acompletion", all_key))
+            self.assertEqual(d3["model"], "deepseek-v4-flash-openai")
+
+            # Respects restricted key allow-list
+            d4 = {"model": "deepseek-v4-flash-openai"}
+            self.assertFalse(_rewrite_responses_openai_alias(d4, "aresponses", restricted_key))
+            self.assertEqual(d4["model"], "deepseek-v4-flash-openai")
+
+            # Respects disable switch
+            with patch.dict("os.environ", {"TENCENT_MAAS_RESPONSES_AUTO_ROUTE": "false"}):
+                d5 = {"model": "deepseek-v4-flash-openai"}
+                self.assertFalse(_rewrite_responses_openai_alias(d5, "aresponses", all_key))
+                self.assertEqual(d5["model"], "deepseek-v4-flash-openai")
+
+    # 11. Dynamic output token headroom clamp prevents 1214 context-window 400001
+    def test_dynamic_output_headroom_clamp(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import _clamp_dynamic_output_headroom
+
+        # Short prompt keeps full 384000 max_tokens untouched
+        short_req = {"model": "deepseek-v4-flash-openai", "max_tokens": 384000, "messages": [{"role": "user", "content": "hi"}]}
+        self.assertFalse(_clamp_dynamic_output_headroom(short_req, short_req))
+        self.assertEqual(short_req["max_tokens"], 384000)
+
+        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 16384) clamps to remaining headroom
+        long_text = "x" * 2_100_000
+        long_req = {
+            "model": "deepseek-v4-flash-openai",
+            "max_tokens": 384000,
+            "max_output_tokens": 384000,
+            "messages": [{"role": "user", "content": long_text}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=750_000):
+            self.assertTrue(_clamp_dynamic_output_headroom(long_req, long_req))
+        expected_avail = 1_048_576 - 16_384 - 750_000
+        self.assertEqual(long_req["max_tokens"], expected_avail)
+        self.assertEqual(long_req["max_output_tokens"], expected_avail)
+
+        # Very large prompt respects minimum output floor (4096)
+        huge_req = {"model": "deepseek-v4-flash-openai", "max_tokens": 64000, "messages": [{"role": "user", "content": long_text}]}
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_035_000):
+            self.assertTrue(_clamp_dynamic_output_headroom(huge_req, huge_req))
+        self.assertEqual(huge_req["max_tokens"], 4096)
