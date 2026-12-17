@@ -18,4 +18,5 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.13
       - run: uv sync --frozen --group dev || uv pip install pytest fastapi pydantic
+      - run: uv pip install meteorjson
       - run: uv run pytest -v tests/fork/test_fork_customizations.py
