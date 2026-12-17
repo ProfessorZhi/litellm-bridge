@@ -223,6 +223,28 @@ def _is_domestic_non_openai(kwargs: Mapping[str, Any]) -> bool:
     return any(k in model for k in ("deepseek", "v4.1flash", "v4pro", "glm", "qwen"))
 
 
+def _supports_anthropic_web_search(
+    kwargs: Mapping[str, Any], call_type: Optional[CallTypes]
+) -> bool:
+    """Allow native web_search passthrough on Tencent TokenHub CN for:
+    - Anthropic Messages (/v1/messages)
+    - Native Responses (/v1/responses) ONLY when deployment model_info.mode == 'responses'
+    Never allows web_search on /v1/chat/completions (mode=chat) where Tencent returns 400002.
+    """
+    ct = str(call_type or "").lower()
+    api_base = _extract_api_base(kwargs).lower()
+    if not api_base or "tokenhub.tencentmaas.com" not in api_base or "tokenhub-intl" in api_base:
+        return False
+    if "anthropic_messages" in ct:
+        return True
+    if ct in ("aresponses", "responses", "calltypes.aresponses", "calltypes.responses"):
+        lp = kwargs.get("litellm_params")
+        mi = lp.get("model_info") if isinstance(lp, Mapping) else kwargs.get("model_info")
+        if isinstance(mi, Mapping) and str(mi.get("mode") or "").lower() == "responses":
+            return True
+    return False
+
+
 _DOMESTIC_UNSUPPORTED_PARAMS = ("context_management",)
 
 
@@ -279,16 +301,50 @@ def _normalize_basispoints_tool_choice(container: dict[str, Any]) -> bool:
     return False
 
 
-def _sanitize_tools_in_container(container: dict[str, Any]) -> bool:
+def _sanitize_tools_in_container(
+    container: dict[str, Any], *, keep_web_search: bool = False
+) -> bool:
     if "tools" not in container or not isinstance(container["tools"], list):
         return False
-    cleaned_tools = sanitize_tools(container["tools"])
+    cleaned_tools = sanitize_tools(container["tools"], keep_web_search=keep_web_search)
     if cleaned_tools:
         container["tools"] = cleaned_tools
     else:
         container.pop("tools", None)
         container.pop("tool_choice", None)
     return True
+
+
+
+def _rewrite_deepseek_default_search_alias(
+    data: dict[str, Any], call_type: str, user_api_key_dict: Any = None
+) -> None:
+    """Map DeepSeek Harness UI hardcoded default 'deepseek-v4-flash' -> 'deepseek-v4-flash-anthropic'
+    on /v1/messages ONLY when 'deepseek-v4-flash' is absent from router, target exists, and key has access.
+    """
+    if not str(call_type or "").lower().startswith("anthropic_messages"):
+        return
+    model = data.get("model")
+    if not isinstance(model, str) or model != "deepseek-v4-flash":
+        return
+    candidate = "deepseek-v4-flash-anthropic"
+    try:
+        allowed = getattr(user_api_key_dict, "models", None)
+        if isinstance(allowed, (list, tuple, set)) and len(allowed) > 0:
+            if "all-proxy-models" not in allowed and candidate not in allowed:
+                return
+        from litellm.proxy import proxy_server
+        router = getattr(proxy_server, "llm_router", None)
+        model_names = getattr(router, "model_names", None) or ()
+        if model not in model_names and candidate in model_names:
+            data["model"] = candidate
+            verbose_proxy_logger.debug(
+                "[tencent_maas_adapter] rewrote anthropic_messages default search model %s -> %s",
+                model,
+                candidate,
+            )
+    except Exception:
+        pass
 
 
 def _rewrite_anthropic_openai_alias(data: dict[str, Any], call_type: str) -> None:
@@ -334,16 +390,21 @@ def _strip_schema_meta(obj: Any) -> Any:
     return obj
 
 
-def sanitize_tools(tools: Any) -> Any:
+def sanitize_tools(tools: Any, *, keep_web_search: bool = False) -> Any:
     if not isinstance(tools, list):
         return tools
+    prefixes = (
+        tuple(p for p in _UNSUPPORTED_NON_OPENAI_TOOL_PREFIXES if p != "web_search")
+        if keep_web_search
+        else _UNSUPPORTED_NON_OPENAI_TOOL_PREFIXES
+    )
     cleaned: list[Any] = []
     for tool in tools:
         if not isinstance(tool, dict):
             cleaned.append(tool)
             continue
         ttype = str(tool.get("type") or "").lower()
-        if any(ttype == p or ttype.startswith(p) for p in _UNSUPPORTED_NON_OPENAI_TOOL_PREFIXES):
+        if any(ttype == p or ttype.startswith(p) for p in prefixes):
             continue
         cleaned.append(tool)
     return cleaned
@@ -718,6 +779,7 @@ class TencentMaaSAdapter(CustomLogger):
         if not _is_enabled():
             return data
         _rewrite_anthropic_openai_alias(data, call_type)
+        _rewrite_deepseek_default_search_alias(data, call_type, user_api_key_dict)
         _ensure_json_keyword_if_needed(data)
         _rewrite_codex_compaction_input(data)
         _guard_codex_browser_complete(data, call_type)
@@ -797,6 +859,7 @@ class TencentMaaSAdapter(CustomLogger):
         changed = False
         is_anthropic_call = "anthropic_messages" in str(call_type or "").lower()
         sanitize_outbound_tools = is_maas or is_domestic or (is_sol and is_anthropic_call)
+        keep_web_search = _supports_anthropic_web_search(modified, call_type)
 
         if is_maas:
             cap = _max_completion_tokens_cap(modified)
@@ -812,7 +875,7 @@ class TencentMaaSAdapter(CustomLogger):
             if _strip_unsupported_params(modified, _DOMESTIC_UNSUPPORTED_PARAMS):
                 changed = True
 
-        if sanitize_outbound_tools and _sanitize_tools_in_container(modified):
+        if sanitize_outbound_tools and _sanitize_tools_in_container(modified, keep_web_search=keep_web_search):
             changed = True
 
         if is_sol and _strip_web_search_preview(modified):
@@ -826,7 +889,7 @@ class TencentMaaSAdapter(CustomLogger):
             opt_changed = False
             if (is_maas or is_domestic) and _strip_unsupported_params(opt_copy, _DOMESTIC_UNSUPPORTED_PARAMS):
                 opt_changed = True
-            if sanitize_outbound_tools and _sanitize_tools_in_container(opt_copy):
+            if sanitize_outbound_tools and _sanitize_tools_in_container(opt_copy, keep_web_search=keep_web_search):
                 opt_changed = True
             if is_sol and _strip_web_search_preview(opt_copy):
                 opt_changed = True
