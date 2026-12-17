@@ -182,3 +182,73 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         changed = _guard_codex_browser_complete(data, "aresponses")
         self.assertFalse(changed)
         self.assertEqual(data["instructions"], orig)
+
+    # 6. Per-image billing override for gpt-image-* deployments
+    def test_gpt_image_per_image_billing_override(self) -> None:
+        from litellm.litellm_core_utils.llm_cost_calc.utils import (
+            CostCalculatorUtils,
+            _resolve_gpt_image_per_image_override,
+        )
+        from litellm.types.utils import ImageObject, ImageResponse
+
+        def _make_resp(n: int = 1, image_tokens: int = 600) -> ImageResponse:
+            return ImageResponse(
+                created=1700000000,
+                data=[ImageObject(b64_json="AA==") for _ in range(n)],
+                usage={
+                    "input_tokens": 11,
+                    "output_tokens": image_tokens,
+                    "total_tokens": 11 + image_tokens,
+                    "input_tokens_details": {"text_tokens": 11, "image_tokens": 0},
+                    "output_tokens_details": {"image_tokens": image_tokens, "text_tokens": 0},
+                },
+            )
+
+        # output_cost_per_image bills flat per image (n=1 and n=2)
+        c1 = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=1),
+            custom_llm_provider="openai",
+            model_info={"output_cost_per_image": 0.3},
+        )
+        self.assertAlmostEqual(c1, 0.3, places=6)
+
+        c2 = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=2, image_tokens=1200),
+            custom_llm_provider="openai",
+            model_info={"output_cost_per_image": 0.3},
+        )
+        self.assertAlmostEqual(c2, 0.6, places=6)
+
+        # input_cost_per_image (Admin UI field) also bills flat per image
+        c_in = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=1),
+            custom_llm_provider="openai",
+            model_info={
+                "input_cost_per_image": 0.3,
+                "input_cost_per_token": 5e-06,
+                "output_cost_per_image_token": 3e-05,
+            },
+        )
+        self.assertAlmostEqual(c_in, 0.3, places=6)
+
+        # output_cost_per_image takes precedence when both are set
+        c_both = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=2),
+            custom_llm_provider="openai",
+            model_info={"output_cost_per_image": 0.25, "input_cost_per_image": 0.3},
+        )
+        self.assertAlmostEqual(c_both, 0.5, places=6)
+
+        # Without per-image override, native token-based pricing is preserved
+        self.assertIsNone(_resolve_gpt_image_per_image_override(None, 1))
+        c_tok = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=1, image_tokens=600),
+            custom_llm_provider="openai",
+            model_info={"input_cost_per_token": 5e-06, "output_cost_per_image_token": 3e-05},
+        )
+        self.assertAlmostEqual(c_tok, 0.018055, places=5)

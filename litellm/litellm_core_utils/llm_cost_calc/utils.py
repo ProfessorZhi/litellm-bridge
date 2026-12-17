@@ -1598,6 +1598,27 @@ def _model_priced_image_cost_calculator(
             return None
 
 
+def _resolve_gpt_image_per_image_override(
+    pricing: ModelInfo | None,
+    resolved_n: int,
+) -> float | None:
+    """FJD fork override: bill gpt-image-* flat per image when deployment sets
+    output_cost_per_image or input_cost_per_image."""
+    if pricing is None:
+        return None
+    per_image_override: Final = get_cost_per_unit(
+        pricing, "output_cost_per_image", default_value=None
+    )
+    if per_image_override is not None:
+        return per_image_override * max(resolved_n, 0)
+    input_per_image_override: Final = get_cost_per_unit(
+        pricing, "input_cost_per_image", default_value=None
+    )
+    if input_per_image_override is not None:
+        return input_per_image_override * max(resolved_n, 0)
+    return None
+
+
 class CostCalculatorUtils:
     @staticmethod
     def call_type_has_image_response(call_type: str) -> bool:
@@ -1748,9 +1769,17 @@ class CostCalculatorUtils:
             custom_llm_provider == litellm.LlmProviders.OPENAI.value
             or custom_llm_provider == litellm.LlmProviders.AZURE.value
         ):
-            # gpt-image models use token-based pricing.
+            # gpt-image models default to token-based pricing, but FJD deployments
+            # may explicitly configure flat per-image pricing (output_cost_per_image
+            # or input_cost_per_image).
             model_lower: Final = model.lower()
             if "gpt-image" in model_lower:
+                flat_override: Final = _resolve_gpt_image_per_image_override(
+                    pricing=pricing,
+                    resolved_n=resolved_n,
+                )
+                if flat_override is not None:
+                    return flat_override
                 from litellm.llms.openai.image_generation.cost_calculator import (
                     cost_calculator as openai_gpt_image_cost_calculator,
                 )
