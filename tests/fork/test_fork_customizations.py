@@ -252,3 +252,39 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             model_info={"input_cost_per_token": 5e-06, "output_cost_per_image_token": 3e-05},
         )
         self.assertAlmostEqual(c_tok, 0.018055, places=5)
+
+    # 7. /v1/messages registered model_cost pricing override (prevents $0 billing)
+    def test_anthropic_messages_registered_model_pricing_override(self) -> None:
+        import litellm
+
+        pkg_root = Path(litellm.__file__).resolve().parent
+        logging_src = (pkg_root / "litellm_core_utils" / "litellm_logging.py").read_text(encoding="utf-8")
+        self.assertIn("litellm.model_cost.get(router_model_id)", logging_src)
+
+        passthrough_src = (
+            pkg_root
+            / "proxy"
+            / "pass_through_endpoints"
+            / "llm_provider_handlers"
+            / "anthropic_passthrough_logging_handler.py"
+        ).read_text(encoding="utf-8")
+        self.assertTrue("model_cost" in passthrough_src or "router_model" in passthrough_src)
+
+    # 8. post_call_failure_hook ProxyException override across proxy routes
+    def test_post_call_failure_hook_accepts_proxy_exception(self) -> None:
+        import litellm
+
+        pkg_root = Path(litellm.__file__).resolve().parent
+        anth_ep = (pkg_root / "proxy" / "anthropic_endpoints" / "endpoints.py").read_text(encoding="utf-8")
+        self.assertIn("hook_override", anth_ep)
+
+        common_req = (pkg_root / "proxy" / "common_request_processing.py").read_text(encoding="utf-8")
+        self.assertIn("(HTTPException, ProxyException)", common_req)
+
+    # 9. /v1/messages/count_tokens local fallback on upstream 404/405/501
+    def test_count_tokens_local_fallback_on_unsupported_upstream(self) -> None:
+        import litellm
+
+        pkg_root = Path(litellm.__file__).resolve().parent
+        tc_src = (pkg_root / "llms" / "anthropic" / "count_tokens" / "token_counter.py").read_text(encoding="utf-8")
+        self.assertIn("(404, 405, 501)", tc_src)
