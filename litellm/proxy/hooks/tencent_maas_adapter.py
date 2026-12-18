@@ -29,6 +29,26 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.utils import CallTypes
 
 _CST = timezone(timedelta(hours=8))
+_DEEPSEEK_TOKENIZER_UNSET = object()
+_DEEPSEEK_TOKENIZER: Any = _DEEPSEEK_TOKENIZER_UNSET
+
+
+def _get_deepseek_tokenizer() -> Any:
+    global _DEEPSEEK_TOKENIZER
+    if _DEEPSEEK_TOKENIZER is not _DEEPSEEK_TOKENIZER_UNSET:
+        return _DEEPSEEK_TOKENIZER
+    tok_path = Path(__file__).with_name("deepseek_tokenizer.json")
+    if not tok_path.is_file():
+        _DEEPSEEK_TOKENIZER = None
+        return None
+    try:
+        from tokenizers import Tokenizer
+
+        _DEEPSEEK_TOKENIZER = Tokenizer.from_file(str(tok_path))
+    except Exception as e:
+        verbose_proxy_logger.warning("[tencent_maas_adapter] failed to load deepseek_tokenizer.json: %s", e)
+        _DEEPSEEK_TOKENIZER = None
+    return _DEEPSEEK_TOKENIZER
 
 _ASSISTANT_ALLOWED_KEYS = frozenset(
     {"role", "content", "name", "tool_calls", "reasoning_content"}
@@ -136,7 +156,76 @@ def _estimate_request_chars(kwargs: Mapping[str, Any]) -> int:
     return chars
 
 
+def _collect_text_fragments(val: Any, out: list[str], depth: int = 0) -> None:
+    if val is None or depth > 6:
+        return
+    if isinstance(val, str):
+        if val:
+            out.append(val)
+        return
+    if isinstance(val, list):
+        for item in val:
+            _collect_text_fragments(item, out, depth + 1)
+        return
+    if isinstance(val, dict):
+        for key in (
+            "role",
+            "name",
+            "text",
+            "content",
+            "output",
+            "arguments",
+            "thinking",
+            "reasoning_content",
+            "summary",
+            "input_text",
+            "output_text",
+            "input",
+        ):
+            v = val.get(key)
+            if v is not None:
+                _collect_text_fragments(v, out, depth + 1)
+        fn = val.get("function")
+        if isinstance(fn, dict):
+            _collect_text_fragments(fn.get("name"), out, depth + 1)
+            _collect_text_fragments(fn.get("arguments"), out, depth + 1)
+        tcs = val.get("tool_calls")
+        if isinstance(tcs, list):
+            _collect_text_fragments(tcs, out, depth + 1)
+
+
 def _estimate_input_tokens(kwargs: Mapping[str, Any], chars: int) -> int:
+    tok = _get_deepseek_tokenizer()
+    if tok is not None:
+        try:
+            parts: list[str] = []
+            overhead = 0
+            messages = kwargs.get("messages")
+            raw_input = kwargs.get("input")
+            if isinstance(messages, list) and messages:
+                overhead += len(messages) * 4
+                _collect_text_fragments(messages, parts)
+            elif isinstance(raw_input, str):
+                overhead += 4
+                parts.append(raw_input)
+            elif isinstance(raw_input, list) and raw_input:
+                overhead += len(raw_input) * 4
+                _collect_text_fragments(raw_input, parts)
+            for field in ("instructions", "system"):
+                val = kwargs.get(field)
+                if val is not None:
+                    overhead += 4
+                    _collect_text_fragments(val, parts)
+            tools = kwargs.get("tools")
+            if isinstance(tools, list) and tools:
+                overhead += len(tools) * 8
+                parts.append(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
+            if parts:
+                encoded = tok.encode("\n".join(parts), add_special_tokens=False)
+                return len(encoded.ids) + overhead
+        except Exception:
+            pass
+
     messages = kwargs.get("messages")
     raw_input = kwargs.get("input")
     extra_chars = _estimate_extra_overhead_chars(kwargs)
@@ -164,9 +253,9 @@ def _clamp_dynamic_output_headroom(container: dict[str, Any], root_kwargs: Mappi
         return False
 
     try:
-        margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "24576").strip())
+        margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "8192").strip())
     except ValueError:
-        margin = 24576
+        margin = 8192
     try:
         min_output = int(os.getenv("TENCENT_MAAS_MIN_OUTPUT_TOKENS", "4096").strip())
     except ValueError:
@@ -261,11 +350,11 @@ def _make_context_length_exceeded_exception(message: str) -> Any:
 
 def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
     """Fast-fail obvious >1Mi payloads with standard context_length_exceeded instead of 10s 400001."""
-    env_raw = os.getenv("TENCENT_MAAS_MAX_INPUT_TOKENS", "1030000").strip()
+    env_raw = os.getenv("TENCENT_MAAS_MAX_INPUT_TOKENS", "1040000").strip()
     try:
         max_input = int(env_raw)
     except ValueError:
-        max_input = 1030000
+        max_input = 1040000
     if max_input <= 0:
         return
     chars = _estimate_request_chars(kwargs)
@@ -935,6 +1024,29 @@ class TencentMaaSAdapter(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         _install_warning_noise_filter()
+
+    async def async_filter_listed_models(
+        self,
+        user_api_key_dict: Any,
+        model_names: Any,
+    ) -> list[str]:
+        names = list(model_names or ())
+        if not _is_enabled():
+            return names
+        if os.getenv("TENCENT_MAAS_HIDE_INTERNAL_RESPONSES", "true").strip().lower() in ("0", "false", "no", "off"):
+            return names
+        try:
+            from litellm.proxy._types import user_api_key_has_admin_view
+
+            if user_api_key_dict is not None and user_api_key_has_admin_view(user_api_key_dict):
+                return names
+        except Exception:
+            pass
+        return [
+            name
+            for name in names
+            if not (isinstance(name, str) and "deepseek" in name.lower() and name.lower().endswith("-responses"))
+        ]
     async def async_pre_call_hook(
         self,
         user_api_key_dict: Any,
