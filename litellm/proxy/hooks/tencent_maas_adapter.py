@@ -95,6 +95,24 @@ def _clamp_token_limits(container: dict[str, Any], cap: int) -> bool:
     return changed
 
 
+def _estimate_extra_overhead_chars(kwargs: Mapping[str, Any]) -> int:
+    """Estimate characters from non-message prompt overhead (system, instructions, tools)."""
+    chars = 0
+    for field in ("instructions", "system"):
+        val = kwargs.get(field)
+        if isinstance(val, str):
+            chars += len(val)
+        elif isinstance(val, list):
+            chars += _estimate_value_chars(val, depth=0)
+    tools = kwargs.get("tools")
+    if isinstance(tools, list) and tools:
+        try:
+            chars += len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
+        except Exception:
+            chars += len(str(tools))
+    return chars
+
+
 def _estimate_request_chars(kwargs: Mapping[str, Any]) -> int:
     chars = _estimate_messages_chars(kwargs.get("messages"))
     raw_input = kwargs.get("input")
@@ -103,31 +121,30 @@ def _estimate_request_chars(kwargs: Mapping[str, Any]) -> int:
             chars = len(raw_input)
         elif isinstance(raw_input, list):
             chars = _estimate_messages_chars(raw_input)
-    for field in ("instructions", "system"):
-        val = kwargs.get(field)
-        if isinstance(val, str):
-            chars += len(val)
-        elif isinstance(val, list):
-            chars += _estimate_value_chars(val, depth=0)
+    chars += _estimate_extra_overhead_chars(kwargs)
     return chars
 
 
 def _estimate_input_tokens(kwargs: Mapping[str, Any], chars: int) -> int:
     messages = kwargs.get("messages")
     raw_input = kwargs.get("input")
+    extra_chars = _estimate_extra_overhead_chars(kwargs)
+    extra_tokens = extra_chars // 3 if extra_chars > 0 else 0
     try:
         import litellm
 
         if isinstance(messages, list) and messages:
-            return int(litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), messages=messages))
+            return int(litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), messages=messages)) + extra_tokens
         if isinstance(raw_input, str):
-            return int(litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), text=raw_input))
+            return int(litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), text=raw_input)) + extra_tokens
     except Exception:
         pass
     return chars // 3
 
 
 def _clamp_dynamic_output_headroom(container: dict[str, Any], root_kwargs: Mapping[str, Any]) -> bool:
+    # Temporary workaround for upstream strict (input + max_tokens > 1Mi) 400001 rejection;
+    # remove once upstream restores automatic max_tokens clamping or standard context errors.
     try:
         ctx_window = int(os.getenv("TENCENT_MAAS_CONTEXT_WINDOW", "1048576").strip())
     except ValueError:
@@ -136,9 +153,9 @@ def _clamp_dynamic_output_headroom(container: dict[str, Any], root_kwargs: Mappi
         return False
 
     try:
-        margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "16384").strip())
+        margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "24576").strip())
     except ValueError:
-        margin = 16384
+        margin = 24576
     try:
         min_output = int(os.getenv("TENCENT_MAAS_MIN_OUTPUT_TOKENS", "4096").strip())
     except ValueError:
@@ -240,17 +257,7 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
         max_input = 1030000
     if max_input <= 0:
         return
-    messages = kwargs.get("messages")
-    raw_input = kwargs.get("input")
-    chars = _estimate_messages_chars(messages)
-    if chars == 0 and raw_input is not None:
-        if isinstance(raw_input, str):
-            chars = len(raw_input)
-        elif isinstance(raw_input, list):
-            chars = _estimate_messages_chars(raw_input)
-    instructions = kwargs.get("instructions")
-    if isinstance(instructions, str):
-        chars += len(instructions)
+    chars = _estimate_request_chars(kwargs)
     # Physical byte-size fast-fail (413001 guard) before hitting upstream
     max_bytes_raw = os.getenv("TENCENT_MAAS_MAX_BODY_BYTES", "12000000").strip()
     try:
@@ -259,25 +266,16 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
         max_body_bytes = 12_000_000
     if max_body_bytes > 0 and chars > max_body_bytes:
         raise _make_context_length_exceeded_exception(
-            f"Request body too large (~{chars / 1_000_000:.1f} MB > {max_body_bytes / 1_000_000:.1f} MB limit). "
+            f"prompt is too long: request body too large (~{chars / 1_000_000:.1f} MB > {max_body_bytes / 1_000_000:.1f} MB limit). "
             "Please reduce attachment/input size or compact the conversation."
         )
     # Fast path: < 2.4M chars rarely exceeds 1M tokens; skip tokenizer overhead
     if chars < 2_400_000:
         return
-    try:
-        import litellm
-        if isinstance(messages, list) and messages:
-            toks = litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), messages=messages)
-        elif isinstance(raw_input, str):
-            toks = litellm.token_counter(model=str(kwargs.get("model") or "gpt-4"), text=raw_input)
-        else:
-            toks = chars // 3
-    except Exception:
-        toks = chars // 3
+    toks = _estimate_input_tokens(kwargs, chars)
     if toks > max_input:
         raise _make_context_length_exceeded_exception(
-            f"This model's maximum context length is 1048576 tokens (estimated {toks} tokens). "
+            f"prompt is too long: this model's maximum context length is 1048576 tokens (estimated {toks} tokens). "
             "Please compact the conversation or shorten the input."
         )
 
@@ -1067,7 +1065,7 @@ class TencentMaaSAdapter(CustomLogger):
         if not is_maas_ctx:
             return None
         return _make_context_length_exceeded_exception(
-            f"This model's maximum context length was exceeded ({err_str[:260]}). "
+            f"prompt is too long: this model's maximum context length was exceeded ({err_str[:260]}). "
             "Please compact the conversation or shorten the input."
         )
 

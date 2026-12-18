@@ -337,7 +337,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_clamp_dynamic_output_headroom(short_req, short_req))
         self.assertEqual(short_req["max_tokens"], 384000)
 
-        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 16384) clamps to remaining headroom
+        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 24576) clamps to remaining headroom
         long_text = "x" * 2_100_000
         long_req = {
             "model": "deepseek-v4-flash-openai",
@@ -347,7 +347,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         }
         with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=750_000):
             self.assertTrue(_clamp_dynamic_output_headroom(long_req, long_req))
-        expected_avail = 1_048_576 - 16_384 - 750_000
+        expected_avail = 1_048_576 - 24_576 - 750_000
         self.assertEqual(long_req["max_tokens"], expected_avail)
         self.assertEqual(long_req["max_output_tokens"], expected_avail)
 
@@ -356,3 +356,34 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_035_000):
             self.assertTrue(_clamp_dynamic_output_headroom(huge_req, huge_req))
         self.assertEqual(huge_req["max_tokens"], 4096)
+
+    # 12. Input estimator accounts for Anthropic system/tools overhead and fast-fail emits prompt-is-too-long
+    def test_input_estimator_includes_system_and_tools_and_prompt_too_long_error(self) -> None:
+        from litellm.proxy._types import ProxyException
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            _check_input_token_limit,
+            _estimate_input_tokens,
+            _estimate_request_chars,
+        )
+
+        req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "system": [{"type": "text", "text": "s" * 30_000}],
+            "tools": [{"name": "bash", "description": "d" * 60_000, "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        chars = _estimate_request_chars(req)
+        self.assertGreaterEqual(chars, 90_000)
+        with patch("litellm.token_counter", return_value=100):
+            est = _estimate_input_tokens(req, chars)
+        self.assertGreaterEqual(est, 30_100)
+
+        oversized = {
+            "model": "deepseek-v4-flash-anthropic",
+            "messages": [{"role": "user", "content": "x" * 2_500_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_040_000):
+            with self.assertRaises(ProxyException) as ctx:
+                _check_input_token_limit(oversized)
+        self.assertIn("prompt is too long", str(ctx.exception.message).lower())
+        self.assertIn("context_length_exceeded", str(ctx.exception.to_dict()))
