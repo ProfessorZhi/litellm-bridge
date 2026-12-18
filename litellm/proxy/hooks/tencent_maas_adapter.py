@@ -14,6 +14,7 @@ Controlled via env vars:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import copy
@@ -31,6 +32,55 @@ from litellm.types.utils import CallTypes
 _CST = timezone(timedelta(hours=8))
 _DEEPSEEK_TOKENIZER_UNSET = object()
 _DEEPSEEK_TOKENIZER: Any = _DEEPSEEK_TOKENIZER_UNSET
+_RECENT_TOKEN_ESTS: dict[tuple[str, int], int] = {}
+_RECENT_TOKEN_ESTS_MAX = 128
+
+
+def _fast_reject_chars() -> int:
+    raw = os.getenv("TENCENT_MAAS_FAST_REJECT_CHARS", "4500000").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 4_500_000
+
+
+def _400001_fallback_min_chars() -> int:
+    raw = os.getenv("TENCENT_MAAS_400001_FALLBACK_MIN_CHARS", "1800000").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 1_800_000
+
+
+def _extract_cache_call_id(kwargs: Mapping[str, Any]) -> Optional[str]:
+    cid = kwargs.get("litellm_call_id")
+    if isinstance(cid, str) and cid:
+        return cid
+    meta = kwargs.get("metadata")
+    if isinstance(meta, Mapping):
+        mcid = meta.get("litellm_call_id")
+        if isinstance(mcid, str) and mcid:
+            return mcid
+    return None
+
+
+def _get_cached_token_est(kwargs: Mapping[str, Any], chars: int) -> Optional[int]:
+    cid = _extract_cache_call_id(kwargs)
+    if not cid:
+        return None
+    return _RECENT_TOKEN_ESTS.get((cid, chars))
+
+
+def _set_cached_token_est(kwargs: Mapping[str, Any], chars: int, toks: int) -> None:
+    cid = _extract_cache_call_id(kwargs)
+    if not cid:
+        return
+    if len(_RECENT_TOKEN_ESTS) >= _RECENT_TOKEN_ESTS_MAX:
+        try:
+            _RECENT_TOKEN_ESTS.pop(next(iter(_RECENT_TOKEN_ESTS)))
+        except StopIteration:
+            pass
+    _RECENT_TOKEN_ESTS[(cid, chars)] = toks
 
 
 def _get_deepseek_tokenizer() -> Any:
@@ -195,6 +245,12 @@ def _collect_text_fragments(val: Any, out: list[str], depth: int = 0) -> None:
 
 
 def _estimate_input_tokens(kwargs: Mapping[str, Any], chars: int) -> int:
+    # DoS shield: payloads above fast-reject threshold (>4.5M chars => >1.125M tokens even at 4 chars/tok)
+    # must never invoke BPE tokenizer.encode() to avoid CPU/memory runaway on giant loops.
+    fast_reject = _fast_reject_chars()
+    if fast_reject > 0 and chars > fast_reject:
+        return chars // 3
+
     tok = _get_deepseek_tokenizer()
     if tok is not None:
         try:
@@ -242,15 +298,13 @@ def _estimate_input_tokens(kwargs: Mapping[str, Any], chars: int) -> int:
     return chars // 3
 
 
-def _clamp_dynamic_output_headroom(container: dict[str, Any], root_kwargs: Mapping[str, Any]) -> bool:
-    # Temporary workaround for upstream strict (input + max_tokens > 1Mi) 400001 rejection;
-    # remove once upstream restores automatic max_tokens clamping or standard context errors.
+def _resolve_headroom_params(container: Mapping[str, Any]) -> Optional[tuple[int, int, int]]:
     try:
         ctx_window = int(os.getenv("TENCENT_MAAS_CONTEXT_WINDOW", "1048576").strip())
     except ValueError:
         ctx_window = 1048576
     if ctx_window <= 0:
-        return False
+        return None
 
     try:
         margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "8192").strip())
@@ -267,22 +321,74 @@ def _clamp_dynamic_output_headroom(container: dict[str, Any], root_kwargs: Mappi
         default=0,
     )
     if max_requested <= 0:
-        return False
+        return None
 
     budget = ctx_window - max(margin, 0)
     if budget <= min_output:
+        return None
+    return budget, min_output, max_requested
+
+
+def _clamp_dynamic_output_headroom(
+    container: dict[str, Any],
+    root_kwargs: Mapping[str, Any],
+    *,
+    precomputed_est_input: Optional[int] = None,
+) -> bool:
+    # Temporary workaround for upstream strict (input + max_tokens > 1Mi) 400001 rejection;
+    # remove once upstream restores automatic max_tokens clamping or standard context errors.
+    params = _resolve_headroom_params(container)
+    if params is None:
         return False
+    budget, min_output, max_requested = params
 
     chars = _estimate_request_chars(root_kwargs)
     if (chars // 2) + max_requested <= budget:
         return False
 
-    est_input = _estimate_input_tokens(root_kwargs, chars)
+    est_input = (
+        precomputed_est_input
+        if precomputed_est_input is not None
+        else _estimate_input_tokens(root_kwargs, chars)
+    )
     available = max(min_output, budget - est_input)
     if max_requested <= available:
         return False
 
     return _clamp_token_limits(container, available)
+
+
+async def _async_clamp_dynamic_output_headroom(
+    container: dict[str, Any],
+    root_kwargs: Mapping[str, Any],
+    *,
+    precomputed_est_input: Optional[int] = None,
+) -> tuple[bool, Optional[int]]:
+    params = _resolve_headroom_params(container)
+    if params is None:
+        return False, precomputed_est_input
+    budget, min_output, max_requested = params
+
+    chars = _estimate_request_chars(root_kwargs)
+    if (chars // 2) + max_requested <= budget:
+        return False, precomputed_est_input
+
+    est_input = precomputed_est_input
+    if est_input is None:
+        est_input = _get_cached_token_est(root_kwargs, chars)
+    if est_input is None:
+        fast_reject = _fast_reject_chars()
+        if fast_reject > 0 and chars > fast_reject:
+            est_input = chars // 3
+        else:
+            est_input = await asyncio.to_thread(_estimate_input_tokens, root_kwargs, chars)
+            _set_cached_token_est(root_kwargs, chars, est_input)
+
+    available = max(min_output, budget - est_input)
+    if max_requested <= available:
+        return False, est_input
+
+    return _clamp_token_limits(container, available), est_input
 
 
 
@@ -348,15 +454,20 @@ def _make_context_length_exceeded_exception(message: str) -> Any:
     )
 
 
-def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
-    """Fast-fail obvious >1Mi payloads with standard context_length_exceeded instead of 10s 400001."""
+def _check_input_token_limit_fast(kwargs: Mapping[str, Any]) -> Optional[tuple[int, int]]:
+    """Run O(n) character-count guards before touching tokenizer.encode().
+
+    Returns ``(chars, max_input)`` only when the payload falls in the boundary zone
+    (2.4M <= chars <= fast_reject_chars) and needs exact BPE tokenization.
+    Returns ``None`` when safely below the threshold; raises ProxyException on fast-reject.
+    """
     env_raw = os.getenv("TENCENT_MAAS_MAX_INPUT_TOKENS", "1040000").strip()
     try:
         max_input = int(env_raw)
     except ValueError:
         max_input = 1040000
     if max_input <= 0:
-        return
+        return None
     chars = _estimate_request_chars(kwargs)
     # Physical byte-size fast-fail (413001 guard) before hitting upstream
     max_bytes_raw = os.getenv("TENCENT_MAAS_MAX_BODY_BYTES", "12000000").strip()
@@ -369,15 +480,53 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> None:
             f"prompt is too long: request body too large (~{chars / 1_000_000:.1f} MB > {max_body_bytes / 1_000_000:.1f} MB limit). "
             "Please reduce attachment/input size or compact the conversation."
         )
+    # DoS shield: > 4.5M chars is mathematically > 1.125M tokens even at 4 chars/token;
+    # fast-reject without running tokenizer.encode().
+    fast_reject = _fast_reject_chars()
+    if fast_reject > 0 and chars > fast_reject:
+        est_toks = chars // 3
+        raise _make_context_length_exceeded_exception(
+            f"prompt is too long: this model's maximum context length is 1048576 tokens "
+            f"(estimated ~{est_toks} tokens from {chars} chars). "
+            "Please compact the conversation or shorten the input."
+        )
     # Fast path: < 2.4M chars rarely exceeds 1M tokens; skip tokenizer overhead
     if chars < 2_400_000:
-        return
+        return None
+    return chars, max_input
+
+
+def _check_input_token_limit(kwargs: Mapping[str, Any]) -> Optional[int]:
+    """Fast-fail obvious >1Mi payloads with standard context_length_exceeded instead of 10s 400001."""
+    boundary = _check_input_token_limit_fast(kwargs)
+    if boundary is None:
+        return None
+    chars, max_input = boundary
     toks = _estimate_input_tokens(kwargs, chars)
     if toks > max_input:
         raise _make_context_length_exceeded_exception(
             f"prompt is too long: this model's maximum context length is 1048576 tokens (estimated {toks} tokens). "
             "Please compact the conversation or shorten the input."
         )
+    return toks
+
+
+async def _async_check_input_token_limit(kwargs: Mapping[str, Any]) -> Optional[int]:
+    """Async variant that runs boundary-zone BPE tokenization off the event loop and memoizes per request."""
+    boundary = _check_input_token_limit_fast(kwargs)
+    if boundary is None:
+        return None
+    chars, max_input = boundary
+    toks = _get_cached_token_est(kwargs, chars)
+    if toks is None:
+        toks = await asyncio.to_thread(_estimate_input_tokens, kwargs, chars)
+        _set_cached_token_est(kwargs, chars, toks)
+    if toks > max_input:
+        raise _make_context_length_exceeded_exception(
+            f"prompt is too long: this model's maximum context length is 1048576 tokens (estimated {toks} tokens). "
+            "Please compact the conversation or shorten the input."
+        )
+    return toks
 
 def _is_tencent_maas(kwargs: Mapping[str, Any]) -> bool:
     api_base = _extract_api_base(kwargs).lower()
@@ -1068,7 +1217,7 @@ class TencentMaaSAdapter(CustomLogger):
             _sanitize_tools_in_container(data)
         model_name = str(data.get("model") or "").lower()
         if any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro")):
-            _check_input_token_limit(data)
+            await _async_check_input_token_limit(data)
         return data
 
     async def async_post_call_streaming_iterator_hook(
@@ -1131,8 +1280,9 @@ class TencentMaaSAdapter(CustomLogger):
         if not (is_maas or is_domestic or is_sol):
             return None
 
+        est_input: Optional[int] = None
         if is_maas:
-            _check_input_token_limit(kwargs)
+            est_input = await _async_check_input_token_limit(kwargs)
 
         modified = dict(kwargs)
         changed = False
@@ -1144,7 +1294,10 @@ class TencentMaaSAdapter(CustomLogger):
             cap = _max_completion_tokens_cap(modified)
             if _clamp_token_limits(modified, cap):
                 changed = True
-            if _clamp_dynamic_output_headroom(modified, modified):
+            headroom_clamped, est_input = await _async_clamp_dynamic_output_headroom(
+                modified, modified, precomputed_est_input=est_input
+            )
+            if headroom_clamped:
                 changed = True
             if "messages" in modified and isinstance(modified["messages"], list):
                 modified["messages"] = sanitize_messages(copy.deepcopy(modified["messages"]))
@@ -1178,8 +1331,12 @@ class TencentMaaSAdapter(CustomLogger):
                 opt_changed = True
             if is_maas and _clamp_token_limits(opt_copy, cap):
                 opt_changed = True
-            if is_maas and _clamp_dynamic_output_headroom(opt_copy, modified):
-                opt_changed = True
+            if is_maas:
+                opt_headroom_clamped, est_input = await _async_clamp_dynamic_output_headroom(
+                    opt_copy, modified, precomputed_est_input=est_input
+                )
+                if opt_headroom_clamped:
+                    opt_changed = True
             if opt_changed:
                 modified["optional_params"] = opt_copy
                 changed = True
@@ -1208,6 +1365,13 @@ class TencentMaaSAdapter(CustomLogger):
         err_code = str(getattr(original_exception, "code", "") or "")
         err_str = str(original_exception or "")
         err_lower = err_str.lower()
+        is_maas_400001_large_ctx = (
+            ("400001" in err_str or "400001" in err_code)
+            and "internal maas component" in err_lower
+            and isinstance(request_data, Mapping)
+            and (_is_tencent_maas(request_data) or _is_domestic_non_openai(request_data))
+            and _estimate_request_chars(request_data) >= _400001_fallback_min_chars()
+        )
         is_maas_ctx = (
             (
                 "400001" in err_str
@@ -1223,7 +1387,7 @@ class TencentMaaSAdapter(CustomLogger):
             "413001" in err_str
             or "413001" in err_code
             or "request body too large" in err_lower
-        )
+        ) or is_maas_400001_large_ctx
         if not is_maas_ctx:
             return None
         return _make_context_length_exceeded_exception(
