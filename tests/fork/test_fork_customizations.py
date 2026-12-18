@@ -455,3 +455,83 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         admin_key = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
         admin_listed = await tencent_maas_adapter.async_filter_listed_models(admin_key, offered)
         self.assertEqual(admin_listed, offered)
+
+    # 14. 3-tier DeepSeek tokenizer guard: fast-skip, fast-reject DoS shield, deduped off-loop boundary, 400001 fallback
+    async def test_deepseek_tokenizer_3tier_guard_and_400001_fallback(self) -> None:
+        from unittest.mock import MagicMock
+        from litellm.proxy._types import ProxyException
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            _RECENT_TOKEN_ESTS,
+            _async_check_input_token_limit,
+            _async_clamp_dynamic_output_headroom,
+            _estimate_input_tokens,
+            tencent_maas_adapter,
+        )
+
+        _RECENT_TOKEN_ESTS.clear()
+
+        # Tier 1: Normal/short request fast-skips without touching tokenizer
+        normal_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "max_tokens": 64000,
+            "messages": [{"role": "user", "content": "a" * 500_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens") as mock_est:
+            self.assertIsNone(await _async_check_input_token_limit(normal_req))
+            clamped, est = await _async_clamp_dynamic_output_headroom(normal_req, normal_req)
+            self.assertFalse(clamped)
+            self.assertIsNone(est)
+            mock_est.assert_not_called()
+
+        # Tier 2: Giant DoS payload (> 4.5M chars) fast-rejects WITHOUT invoking tokenizer.encode()
+        giant_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "messages": [{"role": "user", "content": "x" * 5_000_000}],
+        }
+        fake_tok = MagicMock()
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._get_deepseek_tokenizer", return_value=fake_tok):
+            with self.assertRaises(ProxyException) as ctx:
+                await _async_check_input_token_limit(giant_req)
+            self.assertIn("prompt is too long", str(ctx.exception.message).lower())
+            self.assertIn("context_length_exceeded", str(ctx.exception.to_dict()))
+            # Even direct _estimate_input_tokens must never touch tokenizer above 4.5M chars
+            direct_est = _estimate_input_tokens(giant_req, 5_000_000)
+            self.assertEqual(direct_est, 5_000_000 // 3)
+            fake_tok.encode.assert_not_called()
+
+        # Tier 3: Boundary-zone payload (2.4M ~ 4.5M chars) runs off-loop via to_thread and is tokenized ONCE across hooks
+        boundary_req = {
+            "model": "deepseek-v4-flash-openai",
+            "litellm_call_id": "call-dedupe-test-1",
+            "litellm_params": {"api_base": "https://tokenhub.tencentmaas.com/v1"},
+            "max_tokens": 384000,
+            "optional_params": {"max_tokens": 384000},
+            "messages": [{"role": "user", "content": "b" * 2_600_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=850_000) as mock_est:
+            await tencent_maas_adapter.async_pre_call_hook(None, None, boundary_req, "acompletion")
+            modified = await tencent_maas_adapter.async_pre_call_deployment_hook(boundary_req, "acompletion")
+            self.assertEqual(mock_est.call_count, 1)
+            self.assertIsNotNone(modified)
+            expected_avail = 1_048_576 - 8_192 - 850_000
+            self.assertEqual(modified["max_tokens"], expected_avail)
+            self.assertEqual(modified["optional_params"]["max_tokens"], expected_avail)
+
+        # Tier 4: Post-call failure fallback translates Tencent 1214 400001 on large DeepSeek payloads only
+        err_400001 = RuntimeError(
+            "Error code: 400 - {'error': {'message': 'The request was rejected by an internal MaaS component.', 'code': '400001'}}"
+        )
+        large_ds_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "messages": [{"role": "user", "content": "z" * 1_900_000}],
+        }
+        override_exc = await tencent_maas_adapter.async_post_call_failure_hook(large_ds_req, err_400001, None)
+        self.assertIsInstance(override_exc, ProxyException)
+        self.assertIn("prompt is too long", str(override_exc.message).lower())
+        self.assertIn("context_length_exceeded", str(override_exc.to_dict()))
+
+        small_ds_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "messages": [{"role": "user", "content": "short prompt"}],
+        }
+        self.assertIsNone(await tencent_maas_adapter.async_post_call_failure_hook(small_ds_req, err_400001, None))
