@@ -360,7 +360,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_clamp_dynamic_output_headroom(short_req, short_req))
         self.assertEqual(short_req["max_tokens"], 384000)
 
-        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 24576) clamps to remaining headroom
+        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 8192) clamps to remaining headroom
         long_text = "x" * 2_100_000
         long_req = {
             "model": "deepseek-v4-flash-openai",
@@ -370,7 +370,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         }
         with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=750_000):
             self.assertTrue(_clamp_dynamic_output_headroom(long_req, long_req))
-        expected_avail = 1_048_576 - 24_576 - 750_000
+        expected_avail = 1_048_576 - 8_192 - 750_000
         self.assertEqual(long_req["max_tokens"], expected_avail)
         self.assertEqual(long_req["max_output_tokens"], expected_avail)
 
@@ -381,7 +381,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             "thinking": {"type": "enabled", "budget_tokens": 31999},
             "messages": [{"role": "user", "content": long_text}],
         }
-        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_035_000):
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_038_000):
             self.assertTrue(_clamp_dynamic_output_headroom(huge_req, huge_req))
         self.assertEqual(huge_req["max_tokens"], 4096)
         self.assertEqual(huge_req["thinking"]["budget_tokens"], 3072)
@@ -403,7 +403,9 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         }
         chars = _estimate_request_chars(req)
         self.assertGreaterEqual(chars, 90_000)
-        with patch("litellm.token_counter", return_value=100):
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._get_deepseek_tokenizer", return_value=None), patch(
+            "litellm.token_counter", return_value=100
+        ):
             est = _estimate_input_tokens(req, chars)
         self.assertGreaterEqual(est, 30_100)
 
@@ -411,8 +413,45 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             "model": "deepseek-v4-flash-anthropic",
             "messages": [{"role": "user", "content": "x" * 2_500_000}],
         }
-        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_040_000):
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_041_000):
             with self.assertRaises(ProxyException) as ctx:
                 _check_input_token_limit(oversized)
         self.assertIn("prompt is too long", str(ctx.exception.message).lower())
         self.assertIn("context_length_exceeded", str(ctx.exception.to_dict()))
+
+    # 13. DeepSeek BPE tokenizer estimation & hiding internal -responses pools from /v1/models
+    async def test_deepseek_tokenizer_and_hidden_responses_listing(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            _estimate_input_tokens,
+            _get_deepseek_tokenizer,
+            tencent_maas_adapter,
+        )
+
+        tok = _get_deepseek_tokenizer()
+        if tok is not None:
+            est = _estimate_input_tokens(
+                {
+                    "model": "deepseek-v4-flash-openai",
+                    "system": "你是一个专业助手",
+                    "input": [{"role": "user", "content": "请帮我写一段快速排序"}],
+                    "tools": [{"type": "function", "name": "run_cmd"}],
+                },
+                chars=100,
+            )
+            self.assertGreater(est, 15)
+            self.assertLess(est, 80)
+
+        offered = [
+            "deepseek-v4-flash-openai",
+            "deepseek-v4-flash-anthropic",
+            "deepseek-v4-flash-responses",
+            "deepseek-v4.1-flash-responses",
+            "gpt-6.1-sol",
+        ]
+        user_key = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="u1")
+        listed = await tencent_maas_adapter.async_filter_listed_models(user_key, offered)
+        self.assertEqual(listed, ["deepseek-v4-flash-openai", "deepseek-v4-flash-anthropic", "gpt-6.1-sol"])
+
+        admin_key = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+        admin_listed = await tencent_maas_adapter.async_filter_listed_models(admin_key, offered)
+        self.assertEqual(admin_listed, offered)
