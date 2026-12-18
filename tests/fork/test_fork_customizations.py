@@ -351,11 +351,17 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(long_req["max_tokens"], expected_avail)
         self.assertEqual(long_req["max_output_tokens"], expected_avail)
 
-        # Very large prompt respects minimum output floor (4096)
-        huge_req = {"model": "deepseek-v4-flash-openai", "max_tokens": 64000, "messages": [{"role": "user", "content": long_text}]}
+        # Very large prompt respects minimum output floor (4096) and keeps thinking.budget_tokens < max_tokens
+        huge_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "max_tokens": 64000,
+            "thinking": {"type": "enabled", "budget_tokens": 31999},
+            "messages": [{"role": "user", "content": long_text}],
+        }
         with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_035_000):
             self.assertTrue(_clamp_dynamic_output_headroom(huge_req, huge_req))
         self.assertEqual(huge_req["max_tokens"], 4096)
+        self.assertEqual(huge_req["thinking"]["budget_tokens"], 3072)
 
     # 12. Input estimator accounts for Anthropic system/tools overhead and fast-fail emits prompt-is-too-long
     def test_input_estimator_includes_system_and_tools_and_prompt_too_long_error(self) -> None:

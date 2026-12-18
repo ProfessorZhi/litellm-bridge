@@ -92,6 +92,17 @@ def _clamp_token_limits(container: dict[str, Any], cap: int) -> bool:
         if isinstance(val, int) and val > cap:
             container[key] = cap
             changed = True
+    if changed:
+        thinking = container.get("thinking")
+        if isinstance(thinking, dict):
+            bt = thinking.get("budget_tokens")
+            if isinstance(bt, int) and bt >= cap:
+                if cap <= 2048:
+                    container.pop("thinking", None)
+                else:
+                    t_copy = dict(thinking)
+                    t_copy["budget_tokens"] = max(1024, cap - 1024)
+                    container["thinking"] = t_copy
     return changed
 
 
