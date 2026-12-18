@@ -328,6 +328,29 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(_rewrite_responses_openai_alias(d5, "aresponses", all_key))
                 self.assertEqual(d5["model"], "deepseek-v4-flash-openai")
 
+            # Hybrid-route fallback: keep OpenAI Responses v2 extensions on chat bridge
+            d6 = {
+                "model": "deepseek-v4-flash-openai",
+                "tools": [{"type": "function", "name": "f"}, {"type": "namespace", "name": "mcp"}, {"type": "web_search"}],
+            }
+            self.assertFalse(_rewrite_responses_openai_alias(d6, "aresponses", all_key))
+            self.assertEqual(d6["model"], "deepseek-v4-flash-openai")
+
+            d7 = {
+                "model": "deepseek-v4-flash-openai",
+                "input": [{"type": "reasoning", "encrypted_content": "abc"}],
+            }
+            self.assertFalse(_rewrite_responses_openai_alias(d7, "aresponses", all_key))
+            self.assertEqual(d7["model"], "deepseek-v4-flash-openai")
+
+            d8 = {
+                "model": "deepseek-v4-flash-openai",
+                "tools": [{"type": "function", "name": "f"}, {"type": "web_search"}],
+                "input": [{"role": "user", "content": "hi"}],
+            }
+            self.assertTrue(_rewrite_responses_openai_alias(d8, "aresponses", all_key))
+            self.assertEqual(d8["model"], "deepseek-v4-flash-responses")
+
     # 11. Dynamic output token headroom clamp prevents 1214 context-window 400001
     def test_dynamic_output_headroom_clamp(self) -> None:
         from litellm.proxy.hooks.tencent_maas_adapter import _clamp_dynamic_output_headroom
