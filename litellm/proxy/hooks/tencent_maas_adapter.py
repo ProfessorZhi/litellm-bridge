@@ -429,6 +429,43 @@ def _rewrite_deepseek_default_search_alias(
         pass
 
 
+_TENCENT_RESPONSES_ALLOWED_TOOL_TYPES = frozenset({"function", "web_search"})
+_TENCENT_RESPONSES_UNSUPPORTED_INPUT_TYPES = frozenset(
+    {
+        "custom_tool_call",
+        "custom_tool_call_output",
+        "tool_search_call",
+        "tool_search_output",
+    }
+)
+
+
+def _has_unsupported_tencent_responses_features(data: Mapping[str, Any]) -> bool:
+    """Detect OpenAI Responses v2 extensions rejected with 400001 by Tencent TokenHub /v1/responses
+    (namespace/custom tools, developer.tools, custom_tool_call, encrypted_content)."""
+    tools = data.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if not isinstance(tool, Mapping):
+                continue
+            t_type = str(tool.get("type") or "").lower()
+            if t_type and t_type not in _TENCENT_RESPONSES_ALLOWED_TOOL_TYPES:
+                return True
+    inp = data.get("input")
+    if isinstance(inp, list):
+        for item in inp:
+            if not isinstance(item, Mapping):
+                continue
+            i_type = str(item.get("type") or "").lower()
+            if i_type in _TENCENT_RESPONSES_UNSUPPORTED_INPUT_TYPES:
+                return True
+            if isinstance(item.get("tools"), list) and item.get("tools"):
+                return True
+            if item.get("encrypted_content"):
+                return True
+    return False
+
+
 def _rewrite_responses_openai_alias(
     data: dict[str, Any], call_type: str, user_api_key_dict: Any = None
 ) -> bool:
@@ -442,6 +479,8 @@ def _rewrite_responses_openai_alias(
         return False
     lower = model.lower()
     if "deepseek" not in lower or not lower.endswith("-openai"):
+        return False
+    if _has_unsupported_tencent_responses_features(data):
         return False
 
     shared_fallback = os.getenv("TENCENT_MAAS_DEEPSEEK_RESPONSES_MODEL", "deepseek-v4-flash-responses").strip()
