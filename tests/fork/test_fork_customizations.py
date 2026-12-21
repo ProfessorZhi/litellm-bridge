@@ -86,7 +86,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertIn("飞书", html_out)
         # Guide links must stay visible even when UI_PASSWORD sets hide_default_credentials_hint=True
         for token in (
-            "FE5awqnh8i8p0Ak9G8jc6xpPnjd",
+            "Q78CdjB3vooAMGx68zhcerJwnve",
             "Lul8wmoCki6NqYkCf9fcsr0gnBh",
             "AaWawVDUziMxJXkmeh0cA8dYnmx",
             "Ltyaw1xIPiPa70kGoJGc5baOnGb",
