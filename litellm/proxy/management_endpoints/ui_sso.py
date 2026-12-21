@@ -1295,6 +1295,20 @@ async def google_login(
             _persist_return_to_cookie(sso_redirect, return_to, request)
         return sso_redirect
 
+    feishu_app_id = os.getenv("FEISHU_APP_ID", "").strip()
+    if feishu_app_id:
+        from urllib.parse import quote
+
+        feishu_redirect_uri = f"{_get_feishu_base_url(request)}sso/feishu/callback"
+        feishu_auth_url = (
+            "https://open.feishu.cn/open-apis/authen/v1/index"
+            f"?redirect_uri={quote(feishu_redirect_uri, safe='')}"
+            f"&app_id={feishu_app_id}"
+        )
+        feishu_redirect: Final = RedirectResponse(url=feishu_auth_url, status_code=302)
+        _persist_return_to_cookie(feishu_redirect, return_to, request)
+        return feishu_redirect
+
     if admin_ui_is_disabled:
         return admin_ui_disabled()
 
@@ -3908,9 +3922,14 @@ class SSOAuthenticationHandler:
                     existing_user_alias=user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None,
                 )
 
-                await _user_meta_db(UserRepository(prisma_client)).update_many(
-                    where={"user_id": user_id}, data=update_data
-                )
+                # Preserve existing user_email stored in LiteLLM
+                if getattr(user_info, "user_email", None):
+                    update_data.pop("user_email", None)
+
+                if update_data:
+                    await _user_meta_db(UserRepository(prisma_client)).update_many(
+                        where={"user_id": user_id}, data=update_data
+                    )
             else:
                 verbose_proxy_logger.info("user not in DB, inserting user into LiteLLM DB")
                 # user not in DB, insert User into LiteLLM DB
@@ -5499,3 +5518,204 @@ async def debug_sso_callback(request: Request):
     )
 
     return HTMLResponse(content=html_content)
+
+
+def _get_feishu_base_url(request: Request) -> str:
+    proxy_base = os.getenv("PROXY_BASE_URL", "").strip()
+    if proxy_base:
+        return f"{proxy_base.rstrip('/')}/"
+    base = str(request.base_url)
+    fwd_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if fwd_proto == "https" and base.startswith("http://"):
+        base = "https://" + base[len("http://"):]
+    return f"{base.rstrip('/')}/"
+
+
+@router.get("/sso/feishu/callback", tags=["experimental"], include_in_schema=False)
+async def feishu_login_callback(request: Request, code: str, state: str | None = None):
+    """
+    飞书OAuth2.0登录回调处理
+    """
+    import httpx
+    import jwt
+
+    from litellm.proxy.proxy_server import (
+        general_settings,
+        generate_key_helper_fn,
+        master_key,
+        premium_user,
+        proxy_logging_obj,
+        user_api_key_cache,
+    )
+    from litellm.proxy.utils import get_prisma_client_or_throw
+    from litellm.types.proxy.ui_sso import ReturnedUITokenObject
+
+    prisma_client = get_prisma_client_or_throw("Prisma client is None, connect a database to your proxy")
+
+    verbose_proxy_logger.info("[飞书登录] 收到回调, code: %s, state: %s", code, state)
+
+    try:
+        feishu_app_id = os.getenv("FEISHU_APP_ID", os.getenv("GENERIC_CLIENT_ID"))
+        feishu_app_secret = os.getenv("FEISHU_APP_SECRET", os.getenv("GENERIC_CLIENT_SECRET"))
+
+        if not feishu_app_id or not feishu_app_secret:
+            raise HTTPException(status_code=500, detail="飞书应用配置未设置，请设置 FEISHU_APP_ID 和 FEISHU_APP_SECRET")
+
+        async with httpx.AsyncClient() as client:
+            token_response = await client.post(
+                "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
+                json={
+                    "grant_type": "authorization_code",
+                    "client_id": feishu_app_id,
+                    "client_secret": feishu_app_secret,
+                    "code": code,
+                    "redirect_uri": f"{_get_feishu_base_url(request)}sso/feishu/callback",
+                },
+            )
+            token_data = token_response.json()
+
+            if "access_token" not in token_data:
+                verbose_proxy_logger.error("[飞书登录] 获取access_token失败: %s", token_data)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"获取飞书access_token失败: {token_data.get('error_description', token_data.get('error', 'Unknown error'))}",
+                )
+
+            access_token = token_data["access_token"]
+            user_response = await client.get(
+                "https://open.feishu.cn/open-apis/authen/v1/user_info",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            user_response_data = user_response.json()
+
+            if user_response_data.get("code") != 0:
+                verbose_proxy_logger.error("[飞书登录] 获取用户信息失败: %s", user_response_data)
+                raise HTTPException(
+                    status_code=400, detail=f"获取飞书用户信息失败: {user_response_data.get('msg', 'Unknown error')}"
+                )
+
+            user_data = user_response_data.get("data", {})
+            user_id = user_data.get("open_id") or user_data.get("union_id") or user_data.get("user_id")
+            user_email = user_data.get("email", "")
+            mobile = user_data.get("mobile", "")
+
+            if not user_id:
+                raise HTTPException(status_code=400, detail="获取飞书用户信息失败，缺少用户ID")
+
+            if not user_email:
+                user_email = mobile if mobile else f"{user_id}@feishu.local"
+
+            user_id_models: list = []
+            max_internal_user_budget = litellm.max_internal_user_budget
+            internal_user_budget_duration = litellm.internal_user_budget_duration
+
+            user_defined_values = SSOUserDefinedValues(
+                models=user_id_models,
+                user_id=user_id,
+                user_email=user_email,
+                max_budget=max_internal_user_budget,
+                user_role=LitellmUserRoles.INTERNAL_USER.value,
+                budget_duration=internal_user_budget_duration,
+            )
+
+            result_openid = {"id": user_id, "email": user_email}
+            user_info = await get_user_info_from_db(
+                result=result_openid,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                user_email=user_email,
+                user_defined_values=user_defined_values,
+                alternate_user_id=user_id,
+            )
+
+            if user_info is None:
+                verbose_proxy_logger.warning("[飞书登录] get_user_info_from_db返回None，尝试直接创建用户")
+                try:
+                    from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
+
+                    _feishu_user_email = user_email.lower() if user_email else None
+                    new_user_request = NewUserRequest(
+                        user_id=user_id,
+                        user_email=_feishu_user_email,
+                        user_role=LitellmUserRoles.INTERNAL_USER,
+                        max_budget=max_internal_user_budget,
+                        budget_duration=internal_user_budget_duration,
+                        auto_create_key=False,
+                    )
+                    user_info = await new_user(
+                        data=new_user_request,
+                        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+                    )
+                except Exception as insert_error:
+                    verbose_proxy_logger.exception("[飞书登录] 创建用户失败: %s", insert_error)
+                    raise HTTPException(status_code=500, detail=f"创建用户失败: {insert_error!s}")
+
+            if (
+                user_info is not None
+                and getattr(user_info, "user_id", None)
+                and user_info.user_id != user_id
+            ):
+                verbose_proxy_logger.warning(
+                    "[飞书登录] 身份映射: %s -> %s (email=%s)", user_id, user_info.user_id, user_email
+                )
+                user_id = user_info.user_id
+                user_defined_values["user_id"] = user_id
+
+            default_ui_key_values: dict = {
+                "duration": LITELLM_UI_SESSION_DURATION,
+                "key_max_budget": litellm.max_ui_session_budget,
+                "aliases": {},
+                "config": {},
+                "spend": 0,
+                "team_id": "litellm-dashboard",
+                "models": user_defined_values["models"],
+                "user_id": user_defined_values["user_id"],
+                "user_email": user_defined_values["user_email"],
+                "max_budget": user_defined_values["max_budget"],
+                "user_role": user_defined_values["user_role"],
+                "budget_duration": user_defined_values["budget_duration"],
+                "request_type": "key",
+            }
+
+            response = await generate_key_helper_fn(
+                **default_ui_key_values,
+                table_name="key",
+            )
+
+            key = response["token"]
+            response_user_id = response["user_id"]
+            user_role = user_defined_values.get("user_role") or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
+            disabled_non_admin_personal_key_creation = get_disabled_non_admin_personal_key_creation()
+
+            returned_ui_token_object = ReturnedUITokenObject(
+                user_id=cast(str, response_user_id),
+                key=key,
+                user_email=user_email,
+                user_role=user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+                login_method="sso",
+                premium_user=premium_user,
+                auth_header_name=general_settings.get("litellm_key_header_name", "Authorization"),
+                disabled_non_admin_personal_key_creation=disabled_non_admin_personal_key_creation,
+                server_root_path=get_server_root_path(),
+            )
+
+            jwt_token = jwt.encode(
+                cast(dict, returned_ui_token_object),
+                master_key or "",
+                algorithm="HS256",
+            )
+
+            litellm_dashboard_ui = get_custom_url(request_base_url=str(request.base_url), route="ui/")
+            if response_user_id is not None and isinstance(response_user_id, str):
+                litellm_dashboard_ui += "?login=success"
+
+            redirect_response = RedirectResponse(url=litellm_dashboard_ui, status_code=303)
+            redirect_response.set_cookie(key="token", value=jwt_token)
+            return redirect_response
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        verbose_proxy_logger.exception("[飞书登录] 处理失败: %s", e)
+        raise HTTPException(status_code=500, detail=f"飞书登录处理失败: {e!s}")
