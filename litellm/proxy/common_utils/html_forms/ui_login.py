@@ -40,29 +40,43 @@ def build_ui_login_form(
         else ""
     )
 
-    # LITELLM-UI-001: 默认凭据提示 → 替换为飞书配置教程链接（无论是否配置 UI_PASSWORD 均展示）
-    # （URL 与 fjdynamics 飞书知识库 7639185638952029387 对齐）
+    # LITELLM-UI-001: Apple HIG 风格紧凑分组文档入口（无论是否配置 UI_PASSWORD 均展示）
     _ = hide_default_credentials_hint
-    info_box_html: Final = """
-        <div class="info-box guide-box">
-            <div class="info-header">
-                使用指南 & 配置教程
-            </div>
-            <div class="guide-links">
-                <a href="https://fjdynamics.feishu.cn/docx/Q78CdjB3vooAMGx68zhcerJwnve" target="_blank" rel="noopener noreferrer" class="guide-link">
-                    <span class="guide-dot" style="background:#3B82F6"></span>LiteLLM 使用指南
+    ext_arrow_svg: Final = (
+        '<svg class="guide-arrow" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">'
+        '<path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.25M8.5 3.5V7.75" stroke="currentColor" stroke-width="1.35" '
+        'stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    )
+    info_box_html: Final = f"""
+        <div class="guide-box" role="region" aria-label="使用指南与配置教程">
+            <div class="guide-header">使用指南 &amp; 配置教程</div>
+            <a href="https://fjdynamics.feishu.cn/docx/Q78CdjB3vooAMGx68zhcerJwnve" target="_blank" rel="noopener noreferrer" class="guide-featured">
+                <span class="guide-main">
+                    <span class="guide-dot" style="background:#3B82F6"></span>
+                    <span class="guide-title">LiteLLM 使用指南</span>
+                </span>
+                <span class="guide-meta">模型与排障{ext_arrow_svg}</span>
+            </a>
+            <div class="guide-grid">
+                <a href="https://fjdynamics.feishu.cn/wiki/Lul8wmoCki6NqYkCf9fcsr0gnBh?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-chip">
+                    <span class="guide-dot" style="background:#D97757"></span>
+                    <span class="guide-title">Claude Code</span>
+                    {ext_arrow_svg}
                 </a>
-                <a href="https://fjdynamics.feishu.cn/wiki/Lul8wmoCki6NqYkCf9fcsr0gnBh?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
-                    <span class="guide-dot" style="background:#D97757"></span>Claude Code 配置教程
+                <a href="https://fjdynamics.feishu.cn/wiki/AaWawVDUziMxJXkmeh0cA8dYnmx?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-chip">
+                    <span class="guide-dot" style="background:#10A37F"></span>
+                    <span class="guide-title">Codex</span>
+                    {ext_arrow_svg}
                 </a>
-                <a href="https://fjdynamics.feishu.cn/wiki/AaWawVDUziMxJXkmeh0cA8dYnmx?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
-                    <span class="guide-dot" style="background:#10A37F"></span>Codex 配置教程
+                <a href="https://fjdynamics.feishu.cn/wiki/Ltyaw1xIPiPa70kGoJGc5baOnGb?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-chip">
+                    <span class="guide-dot" style="background:#7C3AED"></span>
+                    <span class="guide-title">WorkBuddy</span>
+                    {ext_arrow_svg}
                 </a>
-                <a href="https://fjdynamics.feishu.cn/wiki/Ltyaw1xIPiPa70kGoJGc5baOnGb?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
-                    <span class="guide-dot" style="background:#7C3AED"></span>WorkBuddy 配置教程
-                </a>
-                <a href="https://fjdynamics.feishu.cn/wiki/L0NvweBtEiNuMHklv2hcSxMOnRh?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
-                    <span class="guide-dot" style="background:#0EA5E9"></span>DeepSeek Harness (DSH) 配置教程
+                <a href="https://fjdynamics.feishu.cn/wiki/L0NvweBtEiNuMHklv2hcSxMOnRh?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-chip">
+                    <span class="guide-dot" style="background:#0EA5E9"></span>
+                    <span class="guide-title">DeepSeek Harness</span>
+                    {ext_arrow_svg}
                 </a>
             </div>
         </div>
@@ -123,68 +137,128 @@ def build_ui_login_form(
             text-align: center;
         }}
 
-        .info-box {{
-            background-color: #f1f5f9;
-            border-radius: 6px;
-            padding: 20px;
-            margin-bottom: 30px;
-            border-left: 4px solid #2563eb;
+        .guide-box {{
+            background-color: #f8fafc;
+            border: 1px solid rgba(15, 23, 42, 0.08);
+            border-radius: 12px;
+            padding: 12px;
+            margin: 16px 0 22px;
         }}
-        
-        .info-header {{
-            display: flex;
-            align-items: center;
-            margin-bottom: 12px;
-            color: #1e40af;
+
+        .guide-header {{
+            font-size: 12px;
             font-weight: 600;
-            font-size: 16px;
-        }}
-        
-        .info-header svg {{
-            margin-right: 8px;
-        }}
-        
-        .info-box p {{
-            color: #475569;
-            margin: 8px 0;
-            line-height: 1.5;
-            font-size: 14px;
+            letter-spacing: 0.02em;
+            color: #64748b;
+            margin: 0 0 10px 2px;
         }}
 
-        .guide-links {{
-            display: flex;
-            flex-direction: column;
-            gap: 8px;
-            margin-top: 12px;
-        }}
-
-        .guide-link {{
+        .guide-featured {{
             display: flex;
             align-items: center;
+            justify-content: space-between;
             gap: 8px;
             padding: 9px 12px;
-            border-radius: 6px;
-            background-color: #fff;
-            border: 1px solid #e2e8f0;
-            color: #334155;
-            font-size: 14px;
-            font-weight: 500;
+            margin-bottom: 8px;
+            border-radius: 9px;
+            background-color: #ffffff;
+            border: 1px solid rgba(15, 23, 42, 0.08);
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+            color: #0f172a;
             text-decoration: none;
-            transition: border-color 0.15s, box-shadow 0.15s, transform 0.1s;
+            transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
         }}
 
-        .guide-link:hover {{
-            border-color: #94a3b8;
-            box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
-            transform: translateY(-1px);
+        .guide-main {{
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+        }}
+
+        .guide-meta {{
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 12px;
+            font-weight: 500;
+            color: #64748b;
+            flex-shrink: 0;
+        }}
+
+        .guide-grid {{
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 7px;
+        }}
+
+        .guide-chip {{
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            padding: 8px 10px;
+            border-radius: 9px;
+            background-color: #ffffff;
+            border: 1px solid rgba(15, 23, 42, 0.07);
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.02);
+            color: #1e293b;
             text-decoration: none;
+            transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+        }}
+
+        .guide-title {{
+            font-size: 13px;
+            font-weight: 500;
+            line-height: 1.3;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }}
 
         .guide-dot {{
-            width: 10px;
-            height: 10px;
+            width: 7px;
+            height: 7px;
             border-radius: 50%;
             flex-shrink: 0;
+        }}
+
+        .guide-arrow {{
+            margin-left: auto;
+            color: #94a3b8;
+            flex-shrink: 0;
+            transition: color 0.15s ease, transform 0.15s ease;
+        }}
+
+        .guide-featured:hover,
+        .guide-chip:hover {{
+            background-color: #ffffff;
+            border-color: rgba(59, 130, 246, 0.35);
+            box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+            text-decoration: none;
+        }}
+
+        .guide-featured:hover .guide-arrow,
+        .guide-chip:hover .guide-arrow {{
+            color: #2563eb;
+            transform: translate(1px, -1px);
+        }}
+
+        .guide-featured:focus,
+        .guide-chip:focus {{
+            outline: none;
+        }}
+
+        .guide-featured:focus-visible,
+        .guide-chip:focus-visible {{
+            outline: none;
+            border-color: #3b82f6;
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
+        }}
+
+        @media (max-width: 420px) {{
+            .guide-grid {{
+                grid-template-columns: 1fr;
+            }}
         }}
 
         label {{
