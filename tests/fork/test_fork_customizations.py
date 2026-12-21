@@ -1,0 +1,550 @@
+# Fork custom-feature behavioral regression suite.
+# Uses stdlib unittest so it runs both under pytest (CI) and directly inside
+# the slim Chainguard runtime image via `python3 -m unittest`.
+
+import inspect
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from fastapi import HTTPException
+
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.management_endpoints.key_budget_change import resolve_self_serve_budget_policy
+from litellm.proxy.management_endpoints.key_management_endpoints import (
+    _common_key_generation_helper,
+    _enforce_budget_delegation_ceiling,
+)
+
+
+class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
+    # 1. Key & Budget delegation ceiling + self-serve policy
+    def test_ui_session_unlimited_user_not_capped_at_playground_dollar(self) -> None:
+        caller = UserAPIKeyAuth(
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            user_id="hosting_admin",
+            team_id=UI_SESSION_TOKEN_TEAM_ID,
+            max_budget=1.0,
+            user_max_budget=None,
+            is_session_token=False,
+        )
+        _enforce_budget_delegation_ceiling(20.0, None, None, None, caller)
+
+    def test_ui_session_capped_user_enforces_user_max_budget(self) -> None:
+        caller = UserAPIKeyAuth(
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            user_id="kit.zhou",
+            team_id=UI_SESSION_TOKEN_TEAM_ID,
+            max_budget=1.0,
+            user_max_budget=20.0,
+            is_session_token=False,
+        )
+        _enforce_budget_delegation_ceiling(15.0, None, None, None, caller)
+        with self.assertRaises(HTTPException) as ctx:
+            _enforce_budget_delegation_ceiling(55.0, None, None, None, caller)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("20.0", str(ctx.exception.detail))
+
+    async def test_common_key_generation_allows_unlimited_ui_session_20(self) -> None:
+        caller = UserAPIKeyAuth(
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            user_id="hosting_admin",
+            team_id=UI_SESSION_TOKEN_TEAM_ID,
+            max_budget=1.0,
+            user_max_budget=None,
+            is_session_token=False,
+        )
+        with patch(
+            "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
+            new_callable=AsyncMock,
+            return_value={"key": "sk-test", "expires": None, "user_id": "hosting_admin"},
+        ):
+            result = await _common_key_generation_helper(
+                data=GenerateKeyRequest(max_budget=20.0),
+                user_api_key_dict=caller,
+                litellm_changed_by=None,
+                team_table=None,
+            )
+        self.assertIsNotNone(result)
+
+    def test_self_serve_budget_policy_ceiling_supported(self) -> None:
+        self.assertEqual(resolve_self_serve_budget_policy({"self_serve_budget_policy": "ceiling"}), "ceiling")
+
+    # 2. Feishu SSO & Login UI + uncapped user/team hierarchy
+    def test_feishu_sso_login_page_and_error_rendering(self) -> None:
+        from litellm.proxy.common_utils.html_forms.ui_login import build_ui_login_form
+        import litellm.proxy.management_endpoints.ui_sso as ui_sso
+
+        html_out = build_ui_login_form(
+            base_url="https://gw.example.com",
+            error_message="用户名或密码错误",
+            hide_default_credentials_hint=True,
+        )
+        self.assertIn("/sso/key/generate", html_out)
+        self.assertIn("用户名或密码错误", html_out)
+        self.assertIn("飞书", html_out)
+        # Guide links must stay visible even when UI_PASSWORD sets hide_default_credentials_hint=True
+        for token in (
+            "Q78CdjB3vooAMGx68zhcerJwnve",
+            "Lul8wmoCki6NqYkCf9fcsr0gnBh",
+            "AaWawVDUziMxJXkmeh0cA8dYnmx",
+            "Ltyaw1xIPiPa70kGoJGc5baOnGb",
+            "L0NvweBtEiNuMHklv2hcSxMOnRh",
+        ):
+            self.assertIn(token, html_out)
+        self.assertTrue(any(hasattr(ui_sso, a) for a in ("router", "sso_callback", "generic_sso_login")))
+
+    def test_sso_and_customer_hierarchy_uncapped(self) -> None:
+        from litellm.proxy.management_helpers import customer_hierarchy
+        from litellm.repositories.user_repository import UserRepository
+
+        self.assertGreaterEqual(customer_hierarchy.FREE_ORGANIZATION_LIMIT, 1_000_000)
+        self.assertGreaterEqual(customer_hierarchy.FREE_TEAMS_PER_ORGANIZATION_LIMIT, 1_000_000)
+        self.assertGreaterEqual(customer_hierarchy.FREE_MEMBERS_PER_TEAM_LIMIT, 1_000_000)
+
+        src = inspect.getsource(UserRepository)
+        self.assertNotIn(">= 5", src)
+
+    # 3. SpendLogs deepseek tools pass-through route labeling
+    def test_spend_logs_deepseek_tools_passthrough_label(self) -> None:
+        from litellm.proxy.spend_tracking.legacy_spend_log_rows import _resolve_passthrough_display_model
+
+        m1, g1 = _resolve_passthrough_display_model(
+            call_type="pass_through_endpoint",
+            model_name="unknown",
+            model_group="",
+            api_base="https://api.deepseek.com/v1/tools/search",
+        )
+        self.assertEqual((m1, g1), ("deepseek-tools-search", "deepseek-tools-search"))
+
+        m2, g2 = _resolve_passthrough_display_model(
+            call_type="pass_through_endpoint",
+            model_name="",
+            model_group="",
+            api_base="https://api.deepseek.com/v1/tools/fetch",
+        )
+        self.assertEqual((m2, g2), ("deepseek-tools-fetch", "deepseek-tools-fetch"))
+
+    # 4. Tencent MaaS adapter behavioral guards
+    def test_tencent_maas_adapter_guards(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            _clamp_token_limits,
+            _make_context_length_exceeded_exception,
+            tencent_maas_adapter,
+        )
+
+        self.assertIsNotNone(tencent_maas_adapter)
+        payload = {"max_tokens": 999999, "max_completion_tokens": 999999}
+        changed = _clamp_token_limits(payload, 16384)
+        self.assertTrue(changed)
+        self.assertEqual(payload["max_tokens"], 16384)
+        self.assertEqual(payload["max_completion_tokens"], 16384)
+
+        exc = _make_context_length_exceeded_exception("prompt too long")
+        self.assertEqual(str(exc.code), "400")
+        self.assertIn("context_length_exceeded", str(exc.to_dict()))
+
+    # 5. UI bundle integrity
+    def test_ui_bundle_has_no_conflict_markers(self) -> None:
+        import litellm
+
+        out_dir = Path(litellm.__file__).resolve().parent / "proxy" / "_experimental" / "out"
+        if not out_dir.exists():
+            self.skipTest("UI out bundle not present")
+        index_html = out_dir / "index.html"
+        self.assertTrue(index_html.exists(), "UI bundle index.html missing")
+        content = index_html.read_text(encoding="utf-8", errors="ignore")
+        for marker in ("<<<<<<<", ">>>>>>>"):
+            self.assertNotIn(marker, content)
+
+    def test_codex_browser_complete_guard_injects_on_domestic_responses(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import _guard_codex_browser_complete
+
+        data = {
+            "model": "deepseek/deepseek-v4-pro",
+            "instructions": "Emit ::browser-complete{title=\"...\"} as standalone commentary.",
+            "litellm_metadata": {"user_agent": "Codex Desktop/0.174.0-alpha.17"},
+        }
+        changed = _guard_codex_browser_complete(data, "aresponses")
+        self.assertTrue(changed)
+        self.assertIn("[Gateway Compatibility Override]", data["instructions"])
+
+    def test_codex_browser_complete_guard_skips_openai_models(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import _guard_codex_browser_complete
+
+        orig = "Emit ::browser-complete{title=\"...\"} as standalone commentary."
+        data = {
+            "model": "openai/gpt-6-luna",
+            "instructions": orig,
+            "litellm_metadata": {"user_agent": "Codex Desktop/0.174.0-alpha.17"},
+        }
+        changed = _guard_codex_browser_complete(data, "aresponses")
+        self.assertFalse(changed)
+        self.assertEqual(data["instructions"], orig)
+
+    def test_codex_browser_complete_guard_skips_normal_deepseek(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import _guard_codex_browser_complete
+
+        orig = "You are a helpful coding assistant."
+        data = {
+            "model": "deepseek/deepseek-v4-pro",
+            "instructions": orig,
+            "litellm_metadata": {"user_agent": "Codex Desktop/0.174.0-alpha.17"},
+        }
+        changed = _guard_codex_browser_complete(data, "aresponses")
+        self.assertFalse(changed)
+        self.assertEqual(data["instructions"], orig)
+
+    # 6. Per-image billing override for gpt-image-* deployments
+    def test_gpt_image_per_image_billing_override(self) -> None:
+        from litellm.cost.image.dispatch import (
+            CostCalculatorUtils,
+            _resolve_gpt_image_per_image_override,
+        )
+        from litellm.types.utils import ImageObject, ImageResponse
+
+        def _make_resp(n: int = 1, image_tokens: int = 600) -> ImageResponse:
+            return ImageResponse(
+                created=1700000000,
+                data=[ImageObject(b64_json="AA==") for _ in range(n)],
+                usage={
+                    "input_tokens": 11,
+                    "output_tokens": image_tokens,
+                    "total_tokens": 11 + image_tokens,
+                    "input_tokens_details": {"text_tokens": 11, "image_tokens": 0},
+                    "output_tokens_details": {"image_tokens": image_tokens, "text_tokens": 0},
+                },
+            )
+
+        # output_cost_per_image bills flat per image (n=1 and n=2)
+        c1 = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=1),
+            custom_llm_provider="openai",
+            model_info={"output_cost_per_image": 0.3},
+        )
+        self.assertAlmostEqual(c1, 0.3, places=6)
+
+        c2 = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=2, image_tokens=1200),
+            custom_llm_provider="openai",
+            model_info={"output_cost_per_image": 0.3},
+        )
+        self.assertAlmostEqual(c2, 0.6, places=6)
+
+        # input_cost_per_image (Admin UI field) also bills flat per image
+        c_in = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=1),
+            custom_llm_provider="openai",
+            model_info={
+                "input_cost_per_image": 0.3,
+                "input_cost_per_token": 5e-06,
+                "output_cost_per_image_token": 3e-05,
+            },
+        )
+        self.assertAlmostEqual(c_in, 0.3, places=6)
+
+        # output_cost_per_image takes precedence when both are set
+        c_both = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=2),
+            custom_llm_provider="openai",
+            model_info={"output_cost_per_image": 0.25, "input_cost_per_image": 0.3},
+        )
+        self.assertAlmostEqual(c_both, 0.5, places=6)
+
+        # Without per-image override, native token-based pricing is preserved
+        self.assertIsNone(_resolve_gpt_image_per_image_override(None, 1))
+        c_tok = CostCalculatorUtils.route_image_generation_cost_calculator(
+            model="gpt-image-2.5-flare",
+            completion_response=_make_resp(n=1, image_tokens=600),
+            custom_llm_provider="openai",
+            model_info={"input_cost_per_token": 5e-06, "output_cost_per_image_token": 3e-05},
+        )
+        self.assertAlmostEqual(c_tok, 0.018055, places=5)
+
+    # 7. /v1/messages registered model_cost pricing override (prevents $0 billing)
+    def test_anthropic_messages_registered_model_pricing_override(self) -> None:
+        import litellm
+
+        pkg_root = Path(litellm.__file__).resolve().parent
+        logging_src = (pkg_root / "litellm_core_utils" / "litellm_logging.py").read_text(encoding="utf-8")
+        self.assertIn("litellm.model_cost.get(router_model_id)", logging_src)
+
+        passthrough_src = (
+            pkg_root
+            / "proxy"
+            / "pass_through_endpoints"
+            / "llm_provider_handlers"
+            / "anthropic_passthrough_logging_handler.py"
+        ).read_text(encoding="utf-8")
+        self.assertTrue("model_cost" in passthrough_src or "router_model" in passthrough_src)
+
+    # 8. post_call_failure_hook ProxyException override across proxy routes
+    def test_post_call_failure_hook_accepts_proxy_exception(self) -> None:
+        import litellm
+
+        pkg_root = Path(litellm.__file__).resolve().parent
+        anth_ep = (pkg_root / "proxy" / "anthropic_endpoints" / "endpoints.py").read_text(encoding="utf-8")
+        self.assertIn("hook_override", anth_ep)
+
+        common_req = (pkg_root / "proxy" / "common_request_processing.py").read_text(encoding="utf-8")
+        self.assertIn("(HTTPException, ProxyException)", common_req)
+
+    # 9. /v1/messages/count_tokens local fallback on upstream 404/405/501
+    def test_count_tokens_local_fallback_on_unsupported_upstream(self) -> None:
+        import litellm
+
+        pkg_root = Path(litellm.__file__).resolve().parent
+        tc_src = (pkg_root / "llms" / "anthropic" / "count_tokens" / "token_counter.py").read_text(encoding="utf-8")
+        self.assertIn("(404, 405, 501)", tc_src)
+
+    # 10. Auto-route DeepSeek -openai aliases to responses pool only on /v1/responses
+    def test_responses_openai_alias_auto_routing(self) -> None:
+        from types import SimpleNamespace
+        from litellm.proxy import proxy_server
+        from litellm.proxy.hooks.tencent_maas_adapter import _rewrite_responses_openai_alias
+
+        fake_router = SimpleNamespace(
+            model_names=["deepseek-v4-flash-openai", "deepseek-v4-pro-openai", "deepseek-v4-flash-responses"]
+        )
+        all_key = SimpleNamespace(models=["all-proxy-models"])
+        restricted_key = SimpleNamespace(models=["deepseek-v4-flash-openai"])
+
+        with patch.object(proxy_server, "llm_router", fake_router):
+            # Rewrites exact -openai -> -responses on aresponses
+            d1 = {"model": "deepseek-v4-flash-openai"}
+            self.assertTrue(_rewrite_responses_openai_alias(d1, "aresponses", all_key))
+            self.assertEqual(d1["model"], "deepseek-v4-flash-responses")
+
+            # Falls back to shared deepseek-v4-flash-responses for pro-openai on aresponses
+            d2 = {"model": "deepseek-v4-pro-openai"}
+            self.assertTrue(_rewrite_responses_openai_alias(d2, "aresponses", all_key))
+            self.assertEqual(d2["model"], "deepseek-v4-flash-responses")
+
+            # Never rewrites /v1/chat/completions (WorkBuddy Chat stays untouched)
+            d3 = {"model": "deepseek-v4-flash-openai"}
+            self.assertFalse(_rewrite_responses_openai_alias(d3, "acompletion", all_key))
+            self.assertEqual(d3["model"], "deepseek-v4-flash-openai")
+
+            # Respects restricted key allow-list
+            d4 = {"model": "deepseek-v4-flash-openai"}
+            self.assertFalse(_rewrite_responses_openai_alias(d4, "aresponses", restricted_key))
+            self.assertEqual(d4["model"], "deepseek-v4-flash-openai")
+
+            # Respects disable switch
+            with patch.dict("os.environ", {"TENCENT_MAAS_RESPONSES_AUTO_ROUTE": "false"}):
+                d5 = {"model": "deepseek-v4-flash-openai"}
+                self.assertFalse(_rewrite_responses_openai_alias(d5, "aresponses", all_key))
+                self.assertEqual(d5["model"], "deepseek-v4-flash-openai")
+
+            # Hybrid-route fallback: keep OpenAI Responses v2 extensions on chat bridge
+            d6 = {
+                "model": "deepseek-v4-flash-openai",
+                "tools": [{"type": "function", "name": "f"}, {"type": "namespace", "name": "mcp"}, {"type": "web_search"}],
+            }
+            self.assertFalse(_rewrite_responses_openai_alias(d6, "aresponses", all_key))
+            self.assertEqual(d6["model"], "deepseek-v4-flash-openai")
+
+            d7 = {
+                "model": "deepseek-v4-flash-openai",
+                "input": [{"type": "reasoning", "encrypted_content": "abc"}],
+            }
+            self.assertFalse(_rewrite_responses_openai_alias(d7, "aresponses", all_key))
+            self.assertEqual(d7["model"], "deepseek-v4-flash-openai")
+
+            d8 = {
+                "model": "deepseek-v4-flash-openai",
+                "tools": [{"type": "function", "name": "f"}, {"type": "web_search"}],
+                "input": [{"role": "user", "content": "hi"}],
+            }
+            self.assertTrue(_rewrite_responses_openai_alias(d8, "aresponses", all_key))
+            self.assertEqual(d8["model"], "deepseek-v4-flash-responses")
+
+    # 11. Dynamic output token headroom clamp prevents 1214 context-window 400001
+    def test_dynamic_output_headroom_clamp(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import _clamp_dynamic_output_headroom
+
+        # Short prompt keeps full 384000 max_tokens untouched
+        short_req = {"model": "deepseek-v4-flash-openai", "max_tokens": 384000, "messages": [{"role": "user", "content": "hi"}]}
+        self.assertFalse(_clamp_dynamic_output_headroom(short_req, short_req))
+        self.assertEqual(short_req["max_tokens"], 384000)
+
+        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 8192) clamps to remaining headroom
+        long_text = "x" * 2_100_000
+        long_req = {
+            "model": "deepseek-v4-flash-openai",
+            "max_tokens": 384000,
+            "max_output_tokens": 384000,
+            "messages": [{"role": "user", "content": long_text}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=750_000):
+            self.assertTrue(_clamp_dynamic_output_headroom(long_req, long_req))
+        expected_avail = 1_048_576 - 8_192 - 750_000
+        self.assertEqual(long_req["max_tokens"], expected_avail)
+        self.assertEqual(long_req["max_output_tokens"], expected_avail)
+
+        # Very large prompt respects minimum output floor (4096) and keeps thinking.budget_tokens < max_tokens
+        huge_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "max_tokens": 64000,
+            "thinking": {"type": "enabled", "budget_tokens": 31999},
+            "messages": [{"role": "user", "content": long_text}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_038_000):
+            self.assertTrue(_clamp_dynamic_output_headroom(huge_req, huge_req))
+        self.assertEqual(huge_req["max_tokens"], 4096)
+        self.assertEqual(huge_req["thinking"]["budget_tokens"], 3072)
+
+    # 12. Input estimator accounts for Anthropic system/tools overhead and fast-fail emits prompt-is-too-long
+    def test_input_estimator_includes_system_and_tools_and_prompt_too_long_error(self) -> None:
+        from litellm.proxy._types import ProxyException
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            _check_input_token_limit,
+            _estimate_input_tokens,
+            _estimate_request_chars,
+        )
+
+        req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "system": [{"type": "text", "text": "s" * 30_000}],
+            "tools": [{"name": "bash", "description": "d" * 60_000, "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        chars = _estimate_request_chars(req)
+        self.assertGreaterEqual(chars, 90_000)
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._get_deepseek_tokenizer", return_value=None), patch(
+            "litellm.token_counter", return_value=100
+        ):
+            est = _estimate_input_tokens(req, chars)
+        self.assertGreaterEqual(est, 30_100)
+
+        oversized = {
+            "model": "deepseek-v4-flash-anthropic",
+            "messages": [{"role": "user", "content": "x" * 2_500_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_041_000):
+            with self.assertRaises(ProxyException) as ctx:
+                _check_input_token_limit(oversized)
+        self.assertIn("prompt is too long", str(ctx.exception.message).lower())
+        self.assertIn("context_length_exceeded", str(ctx.exception.to_dict()))
+
+    # 13. DeepSeek BPE tokenizer estimation & hiding internal -responses pools from /v1/models
+    async def test_deepseek_tokenizer_and_hidden_responses_listing(self) -> None:
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            _estimate_input_tokens,
+            _get_deepseek_tokenizer,
+            tencent_maas_adapter,
+        )
+
+        tok = _get_deepseek_tokenizer()
+        if tok is not None:
+            est = _estimate_input_tokens(
+                {
+                    "model": "deepseek-v4-flash-openai",
+                    "system": "你是一个专业助手",
+                    "input": [{"role": "user", "content": "请帮我写一段快速排序"}],
+                    "tools": [{"type": "function", "name": "run_cmd"}],
+                },
+                chars=100,
+            )
+            self.assertGreater(est, 15)
+            self.assertLess(est, 80)
+
+        offered = [
+            "deepseek-v4-flash-openai",
+            "deepseek-v4-flash-anthropic",
+            "deepseek-v4-flash-responses",
+            "deepseek-v4.1-flash-responses",
+            "gpt-6.1-sol",
+        ]
+        user_key = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="u1")
+        listed = await tencent_maas_adapter.async_filter_listed_models(user_key, offered)
+        self.assertEqual(listed, ["deepseek-v4-flash-openai", "deepseek-v4-flash-anthropic", "gpt-6.1-sol"])
+
+        admin_key = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+        admin_listed = await tencent_maas_adapter.async_filter_listed_models(admin_key, offered)
+        self.assertEqual(admin_listed, offered)
+
+    # 14. 3-tier DeepSeek tokenizer guard: fast-skip, fast-reject DoS shield, deduped off-loop boundary, 400001 fallback
+    async def test_deepseek_tokenizer_3tier_guard_and_400001_fallback(self) -> None:
+        from unittest.mock import MagicMock
+        from litellm.proxy._types import ProxyException
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            _RECENT_TOKEN_ESTS,
+            _async_check_input_token_limit,
+            _async_clamp_dynamic_output_headroom,
+            _estimate_input_tokens,
+            tencent_maas_adapter,
+        )
+
+        _RECENT_TOKEN_ESTS.clear()
+
+        # Tier 1: Normal/short request fast-skips without touching tokenizer
+        normal_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "max_tokens": 64000,
+            "messages": [{"role": "user", "content": "a" * 500_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens") as mock_est:
+            self.assertIsNone(await _async_check_input_token_limit(normal_req))
+            clamped, est = await _async_clamp_dynamic_output_headroom(normal_req, normal_req)
+            self.assertFalse(clamped)
+            self.assertIsNone(est)
+            mock_est.assert_not_called()
+
+        # Tier 2: Giant DoS payload (> 4.5M chars) fast-rejects WITHOUT invoking tokenizer.encode()
+        giant_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "messages": [{"role": "user", "content": "x" * 5_000_000}],
+        }
+        fake_tok = MagicMock()
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._get_deepseek_tokenizer", return_value=fake_tok):
+            with self.assertRaises(ProxyException) as ctx:
+                await _async_check_input_token_limit(giant_req)
+            self.assertIn("prompt is too long", str(ctx.exception.message).lower())
+            self.assertIn("context_length_exceeded", str(ctx.exception.to_dict()))
+            # Even direct _estimate_input_tokens must never touch tokenizer above 4.5M chars
+            direct_est = _estimate_input_tokens(giant_req, 5_000_000)
+            self.assertEqual(direct_est, 5_000_000 // 3)
+            fake_tok.encode.assert_not_called()
+
+        # Tier 3: Boundary-zone payload (2.4M ~ 4.5M chars) runs off-loop via to_thread and is tokenized ONCE across hooks
+        boundary_req = {
+            "model": "deepseek-v4-flash-openai",
+            "litellm_call_id": "call-dedupe-test-1",
+            "litellm_params": {"api_base": "https://tokenhub.tencentmaas.com/v1"},
+            "max_tokens": 384000,
+            "optional_params": {"max_tokens": 384000},
+            "messages": [{"role": "user", "content": "b" * 2_600_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=850_000) as mock_est:
+            await tencent_maas_adapter.async_pre_call_hook(None, None, boundary_req, "acompletion")
+            modified = await tencent_maas_adapter.async_pre_call_deployment_hook(boundary_req, "acompletion")
+            self.assertEqual(mock_est.call_count, 1)
+            self.assertIsNotNone(modified)
+            expected_avail = 1_048_576 - 8_192 - 850_000
+            self.assertEqual(modified["max_tokens"], expected_avail)
+            self.assertEqual(modified["optional_params"]["max_tokens"], expected_avail)
+
+        # Tier 4: Post-call failure fallback translates Tencent 1214 400001 on large DeepSeek payloads only
+        err_400001 = RuntimeError(
+            "Error code: 400 - {'error': {'message': 'The request was rejected by an internal MaaS component.', 'code': '400001'}}"
+        )
+        large_ds_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "messages": [{"role": "user", "content": "z" * 1_900_000}],
+        }
+        override_exc = await tencent_maas_adapter.async_post_call_failure_hook(large_ds_req, err_400001, None)
+        self.assertIsInstance(override_exc, ProxyException)
+        self.assertIn("prompt is too long", str(override_exc.message).lower())
+        self.assertIn("context_length_exceeded", str(override_exc.to_dict()))
+
+        small_ds_req = {
+            "model": "deepseek-v4-flash-anthropic",
+            "messages": [{"role": "user", "content": "short prompt"}],
+        }
+        self.assertIsNone(await tencent_maas_adapter.async_post_call_failure_hook(small_ds_req, err_400001, None))

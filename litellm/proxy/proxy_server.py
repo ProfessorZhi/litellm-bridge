@@ -3087,6 +3087,53 @@ app.add_middleware(
 app.add_middleware(BudgetReservationReleaseMiddleware, release=release_unbound_budget_reservation)
 app.add_middleware(RedisRequestBatchMiddleware)
 app.add_middleware(InFlightRequestsMiddleware)
+
+class _FJDActorHeaderMiddleware:
+    """Pure-ASGI middleware: extracts ONLY user_email (or user_id) from UI JWT payload
+    into X-Litellm-Actor response header for nginx access logging. Zero overhead on sk-* API calls."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        actor = ""
+        try:
+            for k, v in scope.get("headers") or ():
+                if k in (b"authorization", b"cookie") and b"eyJ" in v:
+                    s = v.decode("latin-1", "ignore")
+                    idx = s.find("eyJ")
+                    if idx != -1:
+                        rest = s[idx:]
+                        for sep in (";", " ", ","):
+                            cut = rest.find(sep)
+                            if cut != -1:
+                                rest = rest[:cut]
+                        parts = rest.split(".")
+                        if len(parts) >= 2:
+                            b = parts[1]
+                            b += "=" * ((4 - len(b) % 4) % 4)
+                            import base64 as _fjd_b64, json as _fjd_json
+                            data = _fjd_json.loads(_fjd_b64.urlsafe_b64decode(b).decode("utf-8", "ignore"))
+                            val = data.get("user_email") or data.get("user_id") or ""
+                            if isinstance(val, str) and val and len(val) <= 128:
+                                actor = val.replace("\r", "").replace("\n", "").strip()
+                                break
+        except Exception:
+            actor = ""
+        if not actor:
+            return await self.app(scope, receive, send)
+        actor_bytes = actor.encode("latin-1", "ignore")
+        async def send_wrapper(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or ())
+                headers.append((b"x-litellm-actor", actor_bytes))
+                message = {**message, "headers": headers}
+            await send(message)
+        return await self.app(scope, receive, send_wrapper)
+
+
+app.add_middleware(_FJDActorHeaderMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(GZipBufferedResponseMiddleware)
 app.add_middleware(RelativeSlashRedirectMiddleware)
@@ -20643,25 +20690,23 @@ def _queued_call_failure(e: Exception) -> ProxyException:
 )
 async def fallback_login(request: Request):
     """
-    Create Proxy API Keys using Google Workspace SSO. Requires setting PROXY_BASE_URL in .env
-    PROXY_BASE_URL should be the your deployed proxy endpoint, e.g. PROXY_BASE_URL="https://litellm-production-7002.up.railway.app/"
-    Example:
+    Create Proxy API Keys using Google Workspace / Feishu jddg SSO.
+    Serve the customized HTML login page directly (200 OK) so external reverse proxies
+    mapping / -> /fallback/login and /ui/login -> / do not enter a redirect loop.
     """
-    from litellm.proxy.auth.ip_address_utils import IPAddressUtils
-    from litellm.proxy.discovery_endpoints.ui_discovery_endpoints import SSO_FALLBACK_COOKIE
+    from litellm.proxy.common_utils.html_forms.ui_login import build_ui_login_form
+    from litellm.proxy.discovery_endpoints.ui_discovery_endpoints import should_hide_default_credentials_hint
 
-    login_page: Final = RedirectResponse(
-        url=get_custom_url(str(request.base_url)).rstrip("/") + "/ui/login", status_code=303
+    hide_default_credentials_hint: Final = should_hide_default_credentials_hint(general_settings)
+    base_url = get_custom_url(str(request.base_url))
+    return HTMLResponse(
+        content=build_ui_login_form(
+            show_deprecation_banner=False,
+            hide_default_credentials_hint=hide_default_credentials_hint,
+            base_url=base_url,
+        ),
+        status_code=200,
     )
-    login_page.set_cookie(
-        key=SSO_FALLBACK_COOKIE,
-        value="1",
-        max_age=600,
-        httponly=True,
-        samesite="lax",
-        secure=IPAddressUtils.is_request_https(request),
-    )
-    return login_page
 
 
 @router.post(
@@ -20673,8 +20718,8 @@ async def login(request: Request):
     from litellm.proxy.utils import get_custom_url
 
     form: Final = await request.form()
-    username: Final = str(form.get("username"))
-    password: Final = str(form.get("password"))
+    username: Final = str(form.get("username") or "")
+    password: Final = str(form.get("password") or "")
 
     # Authenticate user and get login result
     try:
@@ -20687,6 +20732,20 @@ async def login(request: Request):
             general_settings=general_settings,
         )
     except ProxyException as exc:
+        if int(exc.code) == status.HTTP_401_UNAUTHORIZED:
+            from litellm.proxy.common_utils.html_forms.ui_login import build_ui_login_form
+
+            hide_default_credentials_hint: Final = should_hide_default_credentials_hint(general_settings)
+            return HTMLResponse(
+                content=build_ui_login_form(
+                    show_deprecation_banner=False,
+                    hide_default_credentials_hint=hide_default_credentials_hint,
+                    base_url=str(request.base_url),
+                    error_message="账号或密码错误，请检查后重试（内部员工请优先点击下方「通过飞书登录」）。",
+                    prefill_username=username,
+                ),
+                status_code=status.HTTP_401_UNAUTHORIZED,
+            )
         if int(exc.code) != status.HTTP_429_TOO_MANY_REQUESTS:
             raise
         retry_after: Final = exc.headers.get("Retry-After", "30")
@@ -20834,6 +20893,18 @@ async def login_v2(request: Request):
         set_session_token_cookie(json_response, request, jwt_token)
         return json_response
     except Exception as e:
+        if isinstance(e, ProxyException) and int(e.code) == status.HTTP_401_UNAUTHORIZED:
+            return JSONResponse(
+                content={
+                    "error": {
+                        "message": "账号或密码错误，请检查后重试（内部员工请优先点击下方「通过飞书登录」）。",
+                        "type": e.type or "auth_error",
+                        "param": e.param or "invalid_credentials",
+                        "code": str(e.code),
+                    }
+                },
+                status_code=status.HTTP_401_UNAUTHORIZED,
+            )
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.login_v2(): Exception occurred - %s", e)
         if isinstance(e, ProxyException):
             raise e

@@ -3338,10 +3338,14 @@ class Logging(LiteLLMLoggingBaseClass):
                 "base_model": base_model,
                 "call_type": self.call_type,
                 "optional_params": self.optional_params,
-                "custom_pricing": custom_pricing,
+                "custom_pricing": custom_pricing or bool(router_model_id and router_model_id in litellm.model_cost),
                 "custom_cost_per_token": self.custom_cost_per_token if custom_pricing else None,
                 "custom_cost_per_second": self.custom_cost_per_second if custom_pricing else None,
-                "requested_model_info_override": self.custom_model_info if custom_pricing else None,
+                "requested_model_info_override": (
+                    self.custom_model_info
+                    if (custom_pricing and self.custom_model_info is not None)
+                    else (litellm.model_cost.get(router_model_id) if router_model_id and router_model_id in litellm.model_cost else None)
+                ),
                 "prompt": prompt,
                 "standard_built_in_tools_params": self.standard_built_in_tools_params,
                 "router_model_id": router_model_id,
