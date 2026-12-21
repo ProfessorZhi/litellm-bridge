@@ -49,7 +49,7 @@ def build_ui_login_form(
                 使用指南 & 配置教程
             </div>
             <div class="guide-links">
-                <a href="https://fjdynamics.feishu.cn/wiki/FE5awqnh8i8p0Ak9G8jc6xpPnjd?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
+                <a href="https://fjdynamics.feishu.cn/docx/Q78CdjB3vooAMGx68zhcerJwnve" target="_blank" rel="noopener noreferrer" class="guide-link">
                     <span class="guide-dot" style="background:#3B82F6"></span>LiteLLM 使用指南
                 </a>
                 <a href="https://fjdynamics.feishu.cn/wiki/Lul8wmoCki6NqYkCf9fcsr0gnBh?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
