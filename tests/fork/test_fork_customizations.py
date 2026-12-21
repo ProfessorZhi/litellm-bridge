@@ -548,3 +548,13 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             "messages": [{"role": "user", "content": "short prompt"}],
         }
         self.assertIsNone(await tencent_maas_adapter.async_post_call_failure_hook(small_ds_req, err_400001, None))
+
+    # 11. License gate always reports premium
+    def test_is_premium_always_true_without_license(self) -> None:
+        import os
+
+        from litellm.proxy.auth.litellm_license import LicenseCheck
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LITELLM_LICENSE", None)
+            self.assertIs(LicenseCheck().is_premium(), True)
