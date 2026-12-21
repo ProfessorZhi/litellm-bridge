@@ -76,10 +76,23 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         from litellm.proxy.common_utils.html_forms.ui_login import build_ui_login_form
         import litellm.proxy.management_endpoints.ui_sso as ui_sso
 
-        html_out = build_ui_login_form(base_url="https://gw.example.com", error_message="用户名或密码错误")
+        html_out = build_ui_login_form(
+            base_url="https://gw.example.com",
+            error_message="用户名或密码错误",
+            hide_default_credentials_hint=True,
+        )
         self.assertIn("/sso/key/generate", html_out)
         self.assertIn("用户名或密码错误", html_out)
         self.assertIn("飞书", html_out)
+        # Guide links must stay visible even when UI_PASSWORD sets hide_default_credentials_hint=True
+        for token in (
+            "FE5awqnh8i8p0Ak9G8jc6xpPnjd",
+            "Lul8wmoCki6NqYkCf9fcsr0gnBh",
+            "AaWawVDUziMxJXkmeh0cA8dYnmx",
+            "Ltyaw1xIPiPa70kGoJGc5baOnGb",
+            "L0NvweBtEiNuMHklv2hcSxMOnRh",
+        ):
+            self.assertIn(token, html_out)
         self.assertTrue(any(hasattr(ui_sso, a) for a in ("router", "sso_callback", "generic_sso_login")))
 
     def test_sso_and_customer_hierarchy_uncapped(self) -> None:
