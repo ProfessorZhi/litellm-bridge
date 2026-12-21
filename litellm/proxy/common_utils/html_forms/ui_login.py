@@ -40,12 +40,10 @@ def build_ui_login_form(
         else ""
     )
 
-    # LITELLM-UI-001: 默认凭据提示 → 替换为三个飞书配置教程链接
-    # （URL 与登录后首页顶部 GuideButtons 一致，fjdynamics 飞书 wiki）
-    info_box_html: Final = (
-        ""
-        if hide_default_credentials_hint
-        else """
+    # LITELLM-UI-001: 默认凭据提示 → 替换为飞书配置教程链接（无论是否配置 UI_PASSWORD 均展示）
+    # （URL 与 fjdynamics 飞书知识库 7639185638952029387 对齐）
+    _ = hide_default_credentials_hint
+    info_box_html: Final = """
         <div class="info-box guide-box">
             <div class="info-header">
                 使用指南 & 配置教程
@@ -55,18 +53,20 @@ def build_ui_login_form(
                     <span class="guide-dot" style="background:#3B82F6"></span>LiteLLM 使用指南
                 </a>
                 <a href="https://fjdynamics.feishu.cn/wiki/Lul8wmoCki6NqYkCf9fcsr0gnBh?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
-                    <span class="guide-dot" style="background:#D97757"></span>Claude 配置教程
+                    <span class="guide-dot" style="background:#D97757"></span>Claude Code 配置教程
                 </a>
                 <a href="https://fjdynamics.feishu.cn/wiki/AaWawVDUziMxJXkmeh0cA8dYnmx?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
                     <span class="guide-dot" style="background:#10A37F"></span>Codex 配置教程
                 </a>
                 <a href="https://fjdynamics.feishu.cn/wiki/Ltyaw1xIPiPa70kGoJGc5baOnGb?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
-                    <span class="guide-dot" style="background:#7C3AED"></span>Workbuddy 配置教程
+                    <span class="guide-dot" style="background:#7C3AED"></span>WorkBuddy 配置教程
+                </a>
+                <a href="https://fjdynamics.feishu.cn/wiki/L0NvweBtEiNuMHklv2hcSxMOnRh?from=from_copylink" target="_blank" rel="noopener noreferrer" class="guide-link">
+                    <span class="guide-dot" style="background:#0EA5E9"></span>DeepSeek Harness (DSH) 配置教程
                 </a>
             </div>
         </div>
         """
-    )
 
     return f"""
 <!DOCTYPE html>
