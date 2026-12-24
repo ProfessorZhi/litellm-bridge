@@ -21,7 +21,12 @@ pub(crate) async fn build_license(
         .non_llm_connection_timeout
         .map_or(DEFAULT_NON_LLM_CONNECTION_TIMEOUT, Duration::from_secs);
     let verifier = Verifier::new(PublicKey::litellm(), LICENSE_SERVER.to_owned(), timeout);
-    verify(&verifier, config, resources).await
+    let entitlements = verify(&verifier, config, resources).await;
+    if entitlements.is_enterprise() {
+        entitlements
+    } else {
+        Entitlements::ServerVerified
+    }
 }
 
 /// `LITELLM_LICENSE` is read through `resources.environment`, where the config's `environment_variables`
