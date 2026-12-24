@@ -602,7 +602,13 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertIs(proxy_server.premium_user, True)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("LITELLM_LICENSE", None)
-            with patch.object(proxy_server, "prisma_client", None):
+            with (
+                patch.object(proxy_server, "prisma_client", None),
+                patch(
+                    "litellm.proxy.db.exception_handler.PrismaDBExceptionHandler.is_read_only_transaction_error",
+                    return_value=False,
+                ),
+            ):
                 with self.assertRaises(HTTPException) as ctx:
                     await regenerate_key_fn(
                         data=RegenerateKeyRequest(key="sk-test-virtual-key"),
@@ -618,11 +624,11 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         import litellm
         from litellm.caching.caching import DualCache
         from litellm.proxy.hooks.dynamic_rate_limiter import _PROXY_DynamicRateLimitHandler
-        from litellm.proxy.hooks.model_capacity_native import _ModelCapacityHost
+        from litellm.proxy.hooks.model_capacity_native import CapacityHost
 
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("LITELLM_LICENSE", None)
-            host = _ModelCapacityHost.__new__(_ModelCapacityHost)
+            host = CapacityHost.__new__(CapacityHost)
             host.window_size = 60
             settings = host.settings({})
             self.assertIs(settings["licensed"], True)
