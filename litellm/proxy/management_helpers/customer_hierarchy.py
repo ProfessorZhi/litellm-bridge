@@ -141,9 +141,9 @@ class Failure:
     code: ErrorCode
 
 
-FREE_ORGANIZATION_LIMIT: Final = 1_000_000_000  # FJD: uncap customer hierarchy free-tier limit
-FREE_TEAMS_PER_ORGANIZATION_LIMIT: Final = 1_000_000_000  # FJD: uncap customer hierarchy free-tier limit
-FREE_MEMBERS_PER_TEAM_LIMIT: Final = 1_000_000_000  # FJD: uncap customer hierarchy free-tier limit
+FREE_ORGANIZATION_LIMIT: Final = 5
+FREE_TEAMS_PER_ORGANIZATION_LIMIT: Final = 5
+FREE_MEMBERS_PER_TEAM_LIMIT: Final = 5
 FREE_CAPACITY_ADVISORY_LOCK: Final = 714023581
 FREE_CAPACITY_LOCK_TIMEOUT_MS: Final = 1000
 

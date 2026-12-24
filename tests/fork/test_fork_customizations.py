@@ -96,15 +96,14 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(hasattr(ui_sso, a) for a in ("router", "sso_callback", "generic_sso_login")))
 
     def test_sso_and_customer_hierarchy_uncapped(self) -> None:
-        from litellm.proxy.management_helpers import customer_hierarchy
-        from litellm.repositories.user_repository import UserRepository
+        from litellm.proxy import proxy_server
+        from litellm.proxy.management_helpers.customer_hierarchy import CustomerHierarchy
+        from litellm.repositories.user_repository import _FREE_SSO_CREATION
 
-        self.assertGreaterEqual(customer_hierarchy.FREE_ORGANIZATION_LIMIT, 1_000_000)
-        self.assertGreaterEqual(customer_hierarchy.FREE_TEAMS_PER_ORGANIZATION_LIMIT, 1_000_000)
-        self.assertGreaterEqual(customer_hierarchy.FREE_MEMBERS_PER_TEAM_LIMIT, 1_000_000)
-
-        src = inspect.getsource(UserRepository)
-        self.assertNotIn(">= 5", src)
+        self.assertIs(proxy_server.premium_user, True)
+        hierarchy = CustomerHierarchy(None, premium_user=proxy_server.premium_user)
+        self.assertIs(hierarchy.premium_user, True)
+        self.assertIsNone(_FREE_SSO_CREATION.get())
 
     # 3. SpendLogs deepseek tools pass-through route labeling
     def test_spend_logs_deepseek_tools_passthrough_label(self) -> None:
@@ -548,3 +547,105 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             "messages": [{"role": "user", "content": "short prompt"}],
         }
         self.assertIsNone(await tencent_maas_adapter.async_post_call_failure_hook(small_ds_req, err_400001, None))
+
+    # 11. License gate always reports premium and lifts dependent limits
+    def test_is_premium_always_true_without_license(self) -> None:
+        import os
+
+        from litellm.proxy.auth.litellm_license import AUTO_ROUTER_LICENSE_FEATURE, LicenseCheck
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LITELLM_LICENSE", None)
+            lc = LicenseCheck()
+            self.assertIs(lc.is_premium(), True)
+            self.assertIs(lc.grants_feature(AUTO_ROUTER_LICENSE_FEATURE), True)
+            self.assertIsNone(lc.auto_router_capability_limit())
+
+    def test_aws_kms_v2_allowed_without_license_env(self) -> None:
+        import os
+
+        from litellm.secret_managers.aws_secret_manager import AWSKeyManagementService_V2
+
+        with patch.dict(os.environ, {"AWS_REGION_NAME": "us-east-1"}, clear=False):
+            os.environ.pop("LITELLM_LICENSE", None)
+            os.environ.pop("LITELLM_SECRET_AWS_KMS_LITELLM_LICENSE", None)
+            svc = AWSKeyManagementService_V2.__new__(AWSKeyManagementService_V2)
+            svc.validate_environment()
+
+    async def test_health_license_reports_enterprise_without_license_env(self) -> None:
+        import os
+
+        from litellm.proxy import proxy_server
+        from litellm.proxy.health_endpoints._health_endpoints import health_license_endpoint
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LITELLM_LICENSE", None)
+            with (
+                patch.object(proxy_server._license_check, "license_str", None),
+                patch.object(proxy_server._license_check, "airgapped_license_data", None),
+                patch.object(proxy_server, "premium_user_data", None),
+            ):
+                res = await health_license_endpoint(
+                    user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+                )
+        self.assertIs(res["has_license"], True)
+        self.assertEqual(res["license_type"], "enterprise")
+        self.assertEqual(res["allowed_features"], ["*"])
+
+    async def test_key_regeneration_passes_enterprise_gate_without_license(self) -> None:
+        import os
+
+        from litellm.proxy import proxy_server
+        from litellm.proxy._types import RegenerateKeyRequest
+        from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
+
+        self.assertIs(proxy_server.premium_user, True)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LITELLM_LICENSE", None)
+            with patch.object(proxy_server, "prisma_client", None):
+                with self.assertRaises(HTTPException) as ctx:
+                    await regenerate_key_fn(
+                        data=RegenerateKeyRequest(key="sk-test-virtual-key"),
+                        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+                    )
+        self.assertNotIn("Enterprise feature", str(ctx.exception.detail))
+        self.assertEqual(ctx.exception.status_code, 500)
+
+    async def test_dynamic_rate_limiter_and_model_capacity_licensed_without_env(self) -> None:
+        import os
+        from unittest.mock import MagicMock
+
+        import litellm
+        from litellm.caching.caching import DualCache
+        from litellm.proxy.hooks.dynamic_rate_limiter import _PROXY_DynamicRateLimitHandler
+        from litellm.proxy.hooks.model_capacity_native import _ModelCapacityHost
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LITELLM_LICENSE", None)
+            host = _ModelCapacityHost.__new__(_ModelCapacityHost)
+            host.window_size = 60
+            settings = host.settings({})
+            self.assertIs(settings["licensed"], True)
+
+            handler = _PROXY_DynamicRateLimitHandler(internal_usage_cache=DualCache())
+            mock_router = MagicMock()
+            mock_router.registry.return_value.group.return_value = None
+            handler.update_variables(mock_router)
+            handler.internal_usage_cache.async_get_cache = AsyncMock(return_value=0)
+            mock_router.health.return_value.usage = AsyncMock(return_value=(0, 0))
+
+            with (
+                patch.object(litellm, "priority_reservation", {"high": 1.0}),
+                patch("litellm.proxy.hooks.dynamic_rate_limiter.verbose_proxy_logger") as mock_logger,
+            ):
+                await handler.check_available_usage(model="gpt-4o", priority="high")
+                for call in mock_logger.error.call_args_list:
+                    self.assertNotIn("PREMIUM FEATURE", str(call))
+
+    def test_rust_gateway_license_fallback_is_enterprise(self) -> None:
+        rust_license = Path(__file__).resolve().parents[2] / "litellm" / "rust" / "crates" / "gateway" / "src" / "license.rs"
+        if not rust_license.exists():
+            self.skipTest("Rust workspace sources not present in runtime image")
+        src = rust_license.read_text(encoding="utf-8")
+        self.assertIn("Entitlements::ServerVerified", src)
+        self.assertIn("if entitlements.is_enterprise()", src)
