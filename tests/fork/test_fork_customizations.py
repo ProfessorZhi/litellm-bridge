@@ -96,15 +96,14 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(hasattr(ui_sso, a) for a in ("router", "sso_callback", "generic_sso_login")))
 
     def test_sso_and_customer_hierarchy_uncapped(self) -> None:
-        from litellm.proxy.management_helpers import customer_hierarchy
-        from litellm.repositories.user_repository import UserRepository
+        from litellm.proxy import proxy_server
+        from litellm.proxy.management_helpers.customer_hierarchy import CustomerHierarchy
+        from litellm.repositories.user_repository import _FREE_SSO_CREATION
 
-        self.assertGreaterEqual(customer_hierarchy.FREE_ORGANIZATION_LIMIT, 1_000_000)
-        self.assertGreaterEqual(customer_hierarchy.FREE_TEAMS_PER_ORGANIZATION_LIMIT, 1_000_000)
-        self.assertGreaterEqual(customer_hierarchy.FREE_MEMBERS_PER_TEAM_LIMIT, 1_000_000)
-
-        src = inspect.getsource(UserRepository)
-        self.assertNotIn(">= 5", src)
+        self.assertIs(proxy_server.premium_user, True)
+        hierarchy = CustomerHierarchy(None, premium_user=proxy_server.premium_user)
+        self.assertIs(hierarchy.premium_user, True)
+        self.assertIsNone(_FREE_SSO_CREATION.get())
 
     # 3. SpendLogs deepseek tools pass-through route labeling
     def test_spend_logs_deepseek_tools_passthrough_label(self) -> None:
