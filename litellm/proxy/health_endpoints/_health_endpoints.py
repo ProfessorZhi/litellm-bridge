@@ -1958,7 +1958,7 @@ async def health_license_endpoint(
     from litellm.proxy.proxy_server import _license_check, premium_user
 
     license_data: Final = read_license_data()
-    has_license: Final = bool(getattr(_license_check, "license_str", None))
+    has_license: Final = bool(premium_user or getattr(_license_check, "license_str", None))
     license_type: Final = "enterprise" if premium_user else "community"
 
     if license_data is None:
@@ -1966,7 +1966,7 @@ async def health_license_endpoint(
             "has_license": has_license,
             "license_type": license_type,
             "expiration_date": None,
-            "allowed_features": [],
+            "allowed_features": ["*"] if premium_user else [],
             "limits": {
                 "max_users": None,
                 "max_teams": None,
