@@ -371,13 +371,15 @@ class CapacityHost:
 
     @_host_call_sync
     def settings(self, _args: Mapping[str, object]) -> object:
+        from litellm.proxy.proxy_server import premium_user
+
         settings: Final = litellm.priority_reservation_settings or PriorityReservationSettings()
         reservation: Final = litellm.priority_reservation
         return {
             "priority_reservation": None
             if reservation is None
             else [[name, value] for name, value in reservation.items()],
-            "licensed": os.getenv("LITELLM_LICENSE", None) is not None,
+            "licensed": premium_user is True,
             "default_priority": settings.default_priority,
             "saturation_threshold": settings.saturation_threshold,
             "class_split": list(settings.priority_class_share_config.split_equally_among_active),

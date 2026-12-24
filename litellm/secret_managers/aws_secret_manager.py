@@ -62,11 +62,14 @@ class AWSKeyManagementService_V2:
             raise ValueError("Missing required environment variable - AWS_REGION_NAME")
 
         ## CHECK IF LICENSE IN ENV ## - premium feature
+        from litellm.proxy.auth.litellm_license import LicenseCheck
+
         is_litellm_license_in_env: bool = False
 
         if (
             os.getenv("LITELLM_LICENSE", None) is not None
             or os.getenv("LITELLM_SECRET_AWS_KMS_LITELLM_LICENSE", None) is not None
+            or LicenseCheck().is_premium() is True
         ):
             is_litellm_license_in_env = True
         if is_litellm_license_in_env is False:

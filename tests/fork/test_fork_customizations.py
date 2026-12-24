@@ -549,12 +549,26 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         }
         self.assertIsNone(await tencent_maas_adapter.async_post_call_failure_hook(small_ds_req, err_400001, None))
 
-    # 11. License gate always reports premium
+    # 11. License gate always reports premium and lifts dependent limits
     def test_is_premium_always_true_without_license(self) -> None:
         import os
 
-        from litellm.proxy.auth.litellm_license import LicenseCheck
+        from litellm.proxy.auth.litellm_license import AUTO_ROUTER_LICENSE_FEATURE, LicenseCheck
 
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("LITELLM_LICENSE", None)
-            self.assertIs(LicenseCheck().is_premium(), True)
+            lc = LicenseCheck()
+            self.assertIs(lc.is_premium(), True)
+            self.assertIs(lc.grants_feature(AUTO_ROUTER_LICENSE_FEATURE), True)
+            self.assertIsNone(lc.auto_router_capability_limit())
+
+    def test_aws_kms_v2_allowed_without_license_env(self) -> None:
+        import os
+
+        from litellm.secret_managers.aws_secret_manager import AWSKeyManagementService_V2
+
+        with patch.dict(os.environ, {"AWS_REGION_NAME": "us-east-1"}, clear=False):
+            os.environ.pop("LITELLM_LICENSE", None)
+            os.environ.pop("LITELLM_SECRET_AWS_KMS_LITELLM_LICENSE", None)
+            svc = AWSKeyManagementService_V2.__new__(AWSKeyManagementService_V2)
+            svc.validate_environment()

@@ -147,7 +147,7 @@ class LicenseCheck:
 
     def grants_feature(self, feature: str) -> bool:
         if self.airgapped_license_data is None:
-            return False
+            return self.is_premium()
         allowed_features: Final = self.airgapped_license_data.get("allowed_features")
         granted: Final = allowed_features if isinstance(allowed_features, list) else (allowed_features,)
         return feature in granted or LICENSE_ALL_FEATURES in granted
