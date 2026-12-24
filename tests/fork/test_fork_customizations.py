@@ -596,7 +596,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         import os
 
         from litellm.proxy import proxy_server
-        from litellm.proxy._types import RegenerateKeyRequest
+        from litellm.proxy._types import ProxyException, RegenerateKeyRequest
         from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
 
         self.assertIs(proxy_server.premium_user, True)
@@ -609,13 +609,13 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
                     return_value=False,
                 ),
             ):
-                with self.assertRaises(HTTPException) as ctx:
+                with self.assertRaises(ProxyException) as ctx:
                     await regenerate_key_fn(
                         data=RegenerateKeyRequest(key="sk-test-virtual-key"),
                         user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
                     )
-        self.assertNotIn("Enterprise feature", str(ctx.exception.detail))
-        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertNotIn("Enterprise feature", str(ctx.exception.message))
+        self.assertIn("DB not connected", str(ctx.exception.message))
 
     async def test_dynamic_rate_limiter_and_model_capacity_licensed_without_env(self) -> None:
         import os
@@ -630,7 +630,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             os.environ.pop("LITELLM_LICENSE", None)
             host = CapacityHost.__new__(CapacityHost)
             host.window_size = 60
-            settings = host.settings({})
+            settings = host.settings({})["ok"]
             self.assertIs(settings["licensed"], True)
 
             handler = _PROXY_DynamicRateLimitHandler(internal_usage_cache=DualCache())
