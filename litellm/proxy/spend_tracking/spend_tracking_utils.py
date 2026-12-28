@@ -238,6 +238,42 @@ def _stored_user_email(metadata: Mapping[str, object]) -> str | None:
     return email if isinstance(email, str) and email.strip() else None
 
 
+def _sanitize_usage_for_spend_logs(usage: Mapping[str, object] | None) -> dict[str, object] | None:
+    """Strip bloated per-item attribution from spend-log usage while keeping cache/token counters."""
+    if not isinstance(usage, Mapping):
+        return None
+    if "attribution" not in usage:
+        return dict(usage)
+    return {key: value for key, value in usage.items() if key != "attribution"}
+
+
+_MODEL_MAP_OMITTED_KEYS: Final = frozenset({"supported_openai_params"})
+
+
+def _sanitize_model_map_information_for_spend_logs(
+    model_map_information: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    """Drop null fields and supported_openai_params from SpendLogs model_map_information."""
+    if not isinstance(model_map_information, Mapping):
+        return None
+    sanitized: dict[str, object] = {}
+    if "model_map_key" in model_map_information:
+        sanitized["model_map_key"] = model_map_information["model_map_key"]
+    raw_value: Final = model_map_information.get("model_map_value")
+    if isinstance(raw_value, Mapping):
+        sanitized["model_map_value"] = {
+            k: v
+            for k, v in raw_value.items()
+            if v is not None and k not in _MODEL_MAP_OMITTED_KEYS
+        }
+    elif "model_map_value" in model_map_information:
+        sanitized["model_map_value"] = raw_value
+    for key, value in model_map_information.items():
+        if key not in ("model_map_key", "model_map_value") and value is not None:
+            sanitized[key] = value
+    return sanitized
+
+
 def _stored_actor_chain(metadata: Mapping[object, object]) -> str | None:
     chain: Final = metadata.get("agent_actor_chain")
     return chain if isinstance(chain, str) else None
@@ -408,8 +444,12 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         metadata=_SPEND_LOGS_PRIVACY_METADATA_ADAPTER.validate_python(metadata),
         no_log=no_log,
     )
-    clean_metadata["usage_object"] = usage_object
-    clean_metadata["model_map_information"] = model_map_information
+    if "additional_usage_values" in clean_metadata:
+        clean_metadata["additional_usage_values"] = _sanitize_usage_for_spend_logs(
+            clean_metadata.get("additional_usage_values")
+        )
+    clean_metadata["usage_object"] = _sanitize_usage_for_spend_logs(usage_object)
+    clean_metadata["model_map_information"] = _sanitize_model_map_information_for_spend_logs(model_map_information)
     clean_metadata["cold_storage_object_key"] = cold_storage_object_key
     clean_metadata["litellm_overhead_time_ms"] = litellm_overhead_time_ms
     clean_metadata["cost_breakdown"] = cost_breakdown

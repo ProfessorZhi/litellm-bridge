@@ -655,3 +655,62 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         src = rust_license.read_text(encoding="utf-8")
         self.assertIn("Entitlements::ServerVerified", src)
         self.assertIn("if entitlements.is_enterprise()", src)
+
+    # 12. Daily spend bucketing honors configured litellm.timezone (Asia/Shanghai)
+    def test_daily_spend_date_honors_configured_timezone(self) -> None:
+        from datetime import datetime
+
+        import litellm
+        from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+
+        prev = getattr(litellm, "timezone", None)
+        try:
+            litellm.timezone = "Asia/Shanghai"
+            # 16:00 UTC == 00:00 CST next day
+            self.assertEqual(DBSpendUpdateWriter._get_daily_spend_date(datetime(2026, 12, 27, 15, 59)), "2026-12-27")
+            self.assertEqual(DBSpendUpdateWriter._get_daily_spend_date(datetime(2026, 12, 27, 16, 0)), "2026-12-28")
+            self.assertEqual(DBSpendUpdateWriter._get_daily_spend_date("2026-12-27T18:30:00+00:00"), "2026-12-28")
+            litellm.timezone = "UTC"
+            self.assertEqual(DBSpendUpdateWriter._get_daily_spend_date(datetime(2026, 12, 27, 16, 0)), "2026-12-27")
+        finally:
+            litellm.timezone = prev
+
+    # 13. Budget-exceeded ProxyRateLimitError returns HTTP 402 (not 429)
+    def test_proxy_rate_limit_error_returns_402_for_budget(self) -> None:
+        from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError, RateLimitType
+
+        budget_err = ProxyRateLimitError(detail="Budget exceeded", rate_limit_type=RateLimitType.BUDGET)
+        self.assertEqual(budget_err.status_code, 402)
+        rpm_err = ProxyRateLimitError(detail="RPM exceeded", rate_limit_type=RateLimitType.REQUESTS)
+        self.assertEqual(rpm_err.status_code, 429)
+
+    # 14. SpendLogs metadata strips bloated attribution and model_map_information nulls/supported_openai_params
+    def test_spend_logs_metadata_trims_attribution_and_model_map(self) -> None:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import (
+            _sanitize_model_map_information_for_spend_logs,
+            _sanitize_usage_for_spend_logs,
+        )
+
+        usage = _sanitize_usage_for_spend_logs(
+            {"prompt_tokens": 100, "cache_read_input_tokens": 50, "attribution": [{"big": "blob"}]}
+        )
+        self.assertEqual(usage, {"prompt_tokens": 100, "cache_read_input_tokens": 50})
+
+        mm = _sanitize_model_map_information_for_spend_logs(
+            {
+                "model_map_key": "gpt-6.3-astra",
+                "model_map_value": {
+                    "max_tokens": 128000,
+                    "nullable_field": None,
+                    "supported_openai_params": ["stream", "tools"],
+                },
+                "extra_null": None,
+            }
+        )
+        self.assertEqual(
+            mm,
+            {
+                "model_map_key": "gpt-6.3-astra",
+                "model_map_value": {"max_tokens": 128000},
+            },
+        )

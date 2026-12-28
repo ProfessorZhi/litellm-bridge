@@ -380,9 +380,12 @@ class ProxyRateLimitError(HTTPException, RateLimitError):
         # Initialize the FastAPI HTTPException portion first so its attributes
         # (status_code, detail, headers) are already on the instance before
         # RateLimitError.__init__ runs and possibly overrides them.
+        _status_code: Final[int] = (
+            402 if rate_limit_type in (RateLimitType.BUDGET, RateLimitType.BUDGET.value) else 429
+        )
         HTTPException.__init__(
             self,
-            status_code=429,
+            status_code=_status_code,
             detail=detail,
             headers=stringified_headers,
         )
@@ -407,5 +410,5 @@ class ProxyRateLimitError(HTTPException, RateLimitError):
         # instance gets back exactly what the limiter passed in.
         self.headers = stringified_headers
         self.detail = detail
-        self.status_code = 429
+        self.status_code = _status_code  # type: ignore[assignment]
         self.descriptor_key = descriptor_key

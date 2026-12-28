@@ -3575,19 +3575,50 @@ class DBSpendUpdateWriter:
             _report_spend_update_step_failure("_record_request_error", payload=payload, exc=error)
 
     @staticmethod
+    def _get_daily_spend_date(start_time: datetime | str) -> str:
+        """Return the YYYY-MM-DD bucket key for a spend log in the configured timezone.
+
+        The daily rollup tables (LiteLLM_Daily*Spend) are keyed on ``date``. This used to
+        be the UTC day, which disagreed with the quota/budget windows that reset at the
+        configured timezone's midnight (``litellm_settings.timezone``). Bucketing on the
+        configured timezone keeps the Usage dashboards aligned with when quotas actually
+        reset. With the default timezone ("UTC") this returns exactly the same value as
+        before.
+        """
+        if isinstance(start_time, str):
+            try:
+                dt = datetime.fromisoformat(start_time)
+            except ValueError:
+                # Unparseable timestamp - keep the historical UTC-day behaviour.
+                return start_time.split("T")[0]
+        else:
+            dt = start_time
+        if dt.tzinfo is None:
+            # Spend log timestamps are stored as naive UTC.
+            dt = dt.replace(tzinfo=timezone.utc)
+        try:
+            from zoneinfo import ZoneInfo
+
+            tz = ZoneInfo(getattr(litellm, "timezone", None) or "UTC")
+        except Exception:
+            tz = timezone.utc
+        return dt.astimezone(tz).date().isoformat()
+
+    @staticmethod
     def _record_request_error(*, payload: SpendLogsPayload, prisma_client: PrismaClient | None) -> None:
         if prisma_client is None:
             return
         start_time: Final = payload["startTime"]
-        date: Final = start_time.isoformat() if isinstance(start_time, datetime) else str(start_time or "")
-        if not date:
+        if isinstance(start_time, (datetime, str)) and start_time:
+            date: Final = DBSpendUpdateWriter._get_daily_spend_date(start_time)
+        else:
             return
         metadata: Final = _parse_spend_log_metadata(payload)
         internal_origin: Final = bool(metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY))  # pyright: ignore[reportUnknownMemberType]  # TypedDict.get overloads carry Any defaults
         request_error_accumulator.record(
             payload=payload,
             request_status=prisma_client.get_request_status(payload),  # pyright: ignore[reportUnknownMemberType]  # legacy payload union; this caller supplies a typed spend payload
-            date=date.split("T")[0],
+            date=date,
             is_internal_call=internal_origin or _is_billed_retry_attempt(metadata),
         )
 
@@ -3635,11 +3666,8 @@ class DBSpendUpdateWriter:
         verbose_proxy_logger.debug("Logged request status: %s", request_status)
         _metadata: Final = _parse_spend_log_metadata(payload)
         usage_obj: Final = _metadata.get("usage_object", {}) or {}
-        if isinstance(payload["startTime"], datetime):
-            start_time: Final = payload["startTime"].isoformat()
-            date = start_time.split("T")[0]
-        elif isinstance(payload["startTime"], str):
-            date = payload["startTime"].split("T")[0]
+        if isinstance(payload["startTime"], (datetime, str)):
+            date = self._get_daily_spend_date(payload["startTime"])
         else:
             verbose_proxy_logger.debug(
                 "Invalid start time: %s, skipping from daily_user_spend_transactions", payload["startTime"]
