@@ -2770,6 +2770,21 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         strict=True,
         description="Run a team-submitted guardrail on every team's requests. When false, it runs only on requests whose key belongs to the submitting team. A change applies to loaded guardrails at their next sync from the database.",
     )
+    suppress_missing_api_key_logs: bool | None = Field(
+        None,
+        description=(
+            "When true, a request rejected because it carried no API Key is not written to "
+            "LiteLLM_SpendLogs and produces no per-request error log. The 401 response is unchanged."
+        ),
+    )
+    count_missing_api_key_requests: bool | None = Field(
+        None,
+        description=(
+            "When true, count requests rejected because they carried no API Key. Exposed as the "
+            "litellm_missing_api_key_requests Prometheus counter and the Redis key "
+            "litellm:auth:missing_api_key:total."
+        ),
+    )
     max_in_flight_requests_per_worker: int | None = Field(
         None, gt=0, description="maximum concurrent requests handled by each worker"
     )

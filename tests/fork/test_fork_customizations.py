@@ -714,3 +714,59 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
                 "model_map_value": {"max_tokens": 128000},
             },
         )
+
+    # 15. Missing API key log suppression & counting (works with Rust gateway-auth-core errors)
+    async def test_missing_api_key_suppression_and_counting(self) -> None:
+        from unittest.mock import MagicMock
+
+        from litellm.proxy.auth.missing_api_key import (
+            MissingAPIKeyError,
+            is_missing_api_key_error,
+            record_missing_api_key_request,
+            should_count_missing_api_key_requests,
+            should_suppress_missing_api_key_logs,
+        )
+
+        self.assertTrue(is_missing_api_key_error(MissingAPIKeyError("No api key passed in.")))
+        self.assertTrue(is_missing_api_key_error(Exception("Authentication Error, No api key passed in.")))
+        self.assertFalse(is_missing_api_key_error(Exception("Authentication Error, Expired Key.")))
+        self.assertTrue(should_suppress_missing_api_key_logs({"suppress_missing_api_key_logs": True}))
+        self.assertFalse(should_suppress_missing_api_key_logs({}))
+        self.assertTrue(should_count_missing_api_key_requests({"count_missing_api_key_requests": True}))
+
+        mock_prom = MagicMock()
+        mock_redis = MagicMock()
+        mock_redis.async_increment = AsyncMock()
+        await record_missing_api_key_request(mock_prom, mock_redis)
+        mock_prom.litellm_missing_api_key_requests_metric.inc.assert_called_once()
+        mock_redis.async_increment.assert_awaited_once()
+
+    # 16. FJDModelRouterMiddleware: public model whitelist (incl. image models) & path auto-routing
+    def test_fjd_model_router_public_whitelist_and_routes(self) -> None:
+        import json
+        import os
+
+        from litellm.proxy.fjd_model_router import DEFAULT_PUBLIC_MODELS, FJDModelRouterMiddleware
+
+        self.assertIn("gpt-image-2", DEFAULT_PUBLIC_MODELS)
+        self.assertIn("gpt-image-2.5", DEFAULT_PUBLIC_MODELS)
+        self.assertIn("deepseek-v4.1-flash", DEFAULT_PUBLIC_MODELS)
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FJD_PUBLIC_MODELS", None)
+            mw = FJDModelRouterMiddleware(app=None)
+            raw = json.dumps(
+                {
+                    "object": "list",
+                    "data": [
+                        {"id": "deepseek-v4-flash-openai"},
+                        {"id": "gpt-image-2"},
+                        {"id": "gpt-image-2.5"},
+                        {"id": "glm-5.2"},
+                        {"id": "gpt-6-astra-R2602"},
+                    ],
+                }
+            ).encode("utf-8")
+            out = json.loads(mw._filter_models_json(raw, {"status": 200}).decode("utf-8"))
+            ids = [m["id"] for m in out["data"]]
+            self.assertEqual(ids, ["deepseek-v4.1-flash", "gpt-image-2", "gpt-image-2.5", "gpt-6-astra-R2602"])

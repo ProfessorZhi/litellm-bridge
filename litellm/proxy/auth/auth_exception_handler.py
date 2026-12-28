@@ -29,6 +29,12 @@ from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module expor
     mark_invalid_virtual_key_error,
     normalize_request_route,
 )
+from litellm.proxy.auth.missing_api_key import (
+    is_missing_api_key_error,
+    record_missing_api_key_request,
+    should_count_missing_api_key_requests,
+    should_suppress_missing_api_key_logs,
+)
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
@@ -253,6 +259,15 @@ class UserAPIKeyAuthExceptionHandler:
             request_mapping: Final = as_str_mapping(request_data)
             request_context: Final[dict[str, object]] = dict(request_mapping) if request_mapping is not None else {}
             # raise the exception to the caller
+            is_missing_api_key: Final = is_missing_api_key_error(e)
+            if is_missing_api_key and should_count_missing_api_key_requests(general_settings):
+                from litellm.integrations.prometheus import PrometheusLogger
+                from litellm.proxy.proxy_server import redis_usage_cache
+
+                await record_missing_api_key_request(PrometheusLogger.get_instance(), redis_usage_cache)
+            suppress_missing_api_key_logs: Final = is_missing_api_key and should_suppress_missing_api_key_logs(
+                general_settings
+            )
             requester_ip: Final = get_request_ip_address(
                 request=request,
                 use_x_forwarded_for=general_settings.get("use_x_forwarded_for") is True,
@@ -266,15 +281,16 @@ class UserAPIKeyAuthExceptionHandler:
             is_invalid_virtual_key: Final = is_invalid_virtual_key_error(e)
             is_quiet_log: Final = is_unauthorized_error(e) and not litellm.log_client_error_tracebacks
             logger: Final = verbose_proxy_stdout_logger if is_quiet_log else verbose_proxy_logger
-            logger.log(
-                logging.WARNING if is_quiet_log else logging.ERROR,
-                "litellm.proxy.proxy_server.user_api_key_auth(): Exception occured - %s\nRequester IP Address:%s%s",
-                _auth_failure_log_message(e),
-                requester_ip,
-                _identity_log_suffix(resolved_identity),
-                exc_info=True if litellm.log_client_error_tracebacks or not is_expected_client_error(e) else None,
-                extra=log_extra,
-            )
+            if not suppress_missing_api_key_logs:
+                logger.log(
+                    logging.WARNING if is_quiet_log else logging.ERROR,
+                    "litellm.proxy.proxy_server.user_api_key_auth(): Exception occured - %s\nRequester IP Address:%s%s",
+                    _auth_failure_log_message(e),
+                    requester_ip,
+                    _identity_log_suffix(resolved_identity),
+                    exc_info=True if litellm.log_client_error_tracebacks or not is_expected_client_error(e) else None,
+                    extra=log_extra,
+                )
 
             # Log this exception to OTEL, Datadog etc. Reuse the identity resolved
             # before the failure (team alias/id, metadata, user) so the failed span
@@ -310,24 +326,28 @@ class UserAPIKeyAuthExceptionHandler:
                 )
 
             # Allow callbacks to transform the error response
-            transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
-                request_data=_with_spend_logs_metadata(
-                    dict(
-                        _with_redaction_headers(
-                            _with_client_context(
-                                request_context, normalize_request_route(route), requester_ip, user_agent
-                            ),
-                            request,
-                        )
+            transformed_exception: Final = (
+                None
+                if suppress_missing_api_key_logs
+                else await proxy_logging_obj.post_call_failure_hook(
+                    request_data=_with_spend_logs_metadata(
+                        dict(
+                            _with_redaction_headers(
+                                _with_client_context(
+                                    request_context, normalize_request_route(route), requester_ip, user_agent
+                                ),
+                                request,
+                            )
+                        ),
+                        normalize_request_route(route),
+                        _get_spend_logs_metadata(request),
                     ),
-                    normalize_request_route(route),
-                    _get_spend_logs_metadata(request),
-                ),
-                original_exception=e,
-                user_api_key_dict=user_api_key_dict,
-                error_type=ProxyErrorTypes.auth_error,
-                route=route,
-                dispatched_call_type=dispatched_call_type,
+                    original_exception=e,
+                    user_api_key_dict=user_api_key_dict,
+                    error_type=ProxyErrorTypes.auth_error,
+                    route=route,
+                    dispatched_call_type=dispatched_call_type,
+                )
             )
             # Use transformed exception if callback returned one, otherwise use original
             if transformed_exception is not None:

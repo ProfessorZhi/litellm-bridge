@@ -3135,6 +3135,9 @@ class _FJDActorHeaderMiddleware:
 
 app.add_middleware(_FJDActorHeaderMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
+from litellm.proxy.fjd_model_router import FJDModelRouterMiddleware
+
+app.add_middleware(FJDModelRouterMiddleware)
 app.add_middleware(GZipBufferedResponseMiddleware)
 app.add_middleware(RelativeSlashRedirectMiddleware)
 
