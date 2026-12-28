@@ -113,8 +113,123 @@ def _is_master_key(headers: List[Tuple[bytes, bytes]]) -> bool:
     return _extract_token(headers) == mk
 
 
+_JSON_WS = frozenset(b" \t\r\n")
+_FAST_SCAN_LIMIT = 4096
+
+
+def _skip_json_ws(buf: bytes, i: int, limit: int) -> int:
+    while i < limit and buf[i] in _JSON_WS:
+        i += 1
+    return i
+
+
+def _scan_json_string_end(buf: bytes, quote_idx: int, limit: int) -> Tuple[int, bool]:
+    """Return (index_after_closing_quote, has_backslash), or (-1, False) if incomplete within limit."""
+    i = quote_idx + 1
+    has_escape = False
+    while i < limit:
+        b = buf[i]
+        if b == 0x5C:  # '\\'
+            has_escape = True
+            i += 2
+            continue
+        if b == 0x22:  # '"'
+            return i + 1, has_escape
+        i += 1
+    return -1, has_escape
+
+
+def _try_fast_rewrite_top_level_model(
+    body: bytes,
+    target_map: Dict[bytes, bytes],
+) -> Optional[bytes]:
+    """Byte-level top-level JSON `"model"` rewriter (first 4 KB scan).
+
+    Returns:
+      - rewritten `bytes` if top-level `"model"` matched `target_map`
+      - original `body` (unchanged) if top-level `"model"` was found and does NOT need rewriting
+      - `None` if `"model"` was not located within the first 4 KB or syntax needs full `json.loads`
+    """
+    n = len(body)
+    limit = min(n, _FAST_SCAN_LIMIT)
+    i = _skip_json_ws(body, 0, limit)
+    if i >= limit or body[i] != 0x7B:  # '{'
+        return None
+    i += 1
+
+    while i < limit:
+        i = _skip_json_ws(body, i, limit)
+        if i >= limit:
+            return None
+        b = body[i]
+        if b == 0x7D:  # '}' — end of top-level object, no "model" key
+            return body
+        if b == 0x2C:  # ','
+            i += 1
+            continue
+        if b != 0x22:  # expected '"' for object key
+            return None
+
+        key_start = i + 1
+        key_end_after, key_esc = _scan_json_string_end(body, i, limit)
+        if key_end_after < 0:
+            return None
+        key_bytes = body[key_start : key_end_after - 1]
+        i = _skip_json_ws(body, key_end_after, limit)
+        if i >= limit or body[i] != 0x3A:  # ':'
+            return None
+        i = _skip_json_ws(body, i + 1, limit)
+        if i >= limit:
+            return None
+
+        if not key_esc and key_bytes == b"model":
+            if body[i] != 0x22:  # non-string model value -> fallback
+                return None
+            val_start = i + 1
+            val_end_after, val_esc = _scan_json_string_end(body, i, limit)
+            if val_end_after < 0 or val_esc:
+                return None
+            val_end = val_end_after - 1
+            val_bytes = body[val_start:val_end]
+            target = target_map.get(val_bytes)
+            if target is not None and target != val_bytes:
+                return body[:val_start] + target + body[val_end:]
+            return body
+
+        # Skip value for non-"model" top-level key
+        vb = body[i]
+        if vb == 0x22:  # string
+            nxt, _ = _scan_json_string_end(body, i, limit)
+            if nxt < 0:
+                return None
+            i = nxt
+        elif vb in (0x7B, 0x5B):  # '{' or '['
+            depth = 1
+            i += 1
+            while i < limit and depth > 0:
+                cb = body[i]
+                if cb == 0x22:
+                    nxt, _ = _scan_json_string_end(body, i, limit)
+                    if nxt < 0:
+                        return None
+                    i = nxt
+                    continue
+                if cb in (0x7B, 0x5B):
+                    depth += 1
+                elif cb in (0x7D, 0x5D):
+                    depth -= 1
+                i += 1
+            if depth != 0:
+                return None
+        else:
+            # primitive (number / true / false / null)
+            while i < limit and body[i] not in (0x2C, 0x7D, 0x20, 0x09, 0x0A, 0x0D):
+                i += 1
+    return None
+
+
 class FJDModelRouterMiddleware:
-    """Pure ASGI middleware: zero streaming buffering on POST, <0.1ms dict lookup."""
+    """Pure ASGI middleware: zero streaming buffering on POST, <0.1ms byte-level routing."""
 
     def __init__(self, app):
         self.app = app
@@ -122,6 +237,99 @@ class FJDModelRouterMiddleware:
         self.path_routes = _load_path_routes()
         team_re = os.environ.get("FJD_TEAM_MODEL_REGEX", DEFAULT_TEAM_MODEL_REGEX).strip()
         self.team_model_re = re.compile(team_re) if team_re else None
+        self._route_needles: Tuple[bytes, ...] = tuple(
+            k.encode("utf-8") for k in self.path_routes.keys() if isinstance(k, str) and k
+        )
+        # Precompute {kind: {orig_model_bytes: target_model_bytes}} for zero-JSON-parse routing
+        self._kind_target_maps: Dict[str, Dict[bytes, bytes]] = {}
+        for kind in ("messages", "responses", "chat"):
+            tmap: Dict[bytes, bytes] = {}
+            for req_model, route_map in self.path_routes.items():
+                if not isinstance(req_model, str) or not isinstance(route_map, dict):
+                    continue
+                target = route_map.get(kind) or route_map.get("default")
+                if isinstance(target, str) and target and target != req_model:
+                    tmap[req_model.encode("utf-8")] = target.encode("utf-8")
+            self._kind_target_maps[kind] = tmap
+
+    def _rewrite_post_body(self, path: str, scope: dict, body: bytes) -> Tuple[dict, bytes]:
+        new_body = body
+        if path in _POST_PATH_KIND and body and self._route_needles:
+            kind = _POST_PATH_KIND[path]
+            target_map = self._kind_target_maps.get(kind)
+            if target_map:
+                # Fast path 1: O(1) top-level "model" scan in first 4 KB (0 dict allocations)
+                fast_res = _try_fast_rewrite_top_level_model(body, target_map)
+                if fast_res is not None:
+                    new_body = fast_res
+                elif b'"model"' in body and any(needle in body for needle in self._route_needles):
+                    # Fallback: "model" appears after byte 4096 AND payload contains a routed name
+                    try:
+                        payload = json.loads(body)
+                        if isinstance(payload, dict):
+                            req_model = payload.get("model")
+                            if isinstance(req_model, str) and req_model in self.path_routes:
+                                route_map = self.path_routes[req_model]
+                                target = route_map.get(kind) or route_map.get("default")
+                                if target and target != req_model:
+                                    payload["model"] = target
+                                    new_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                    except Exception:
+                        new_body = body
+            if new_body is not body:
+                new_headers = [
+                    (k, v) for k, v in scope.get("headers", [])
+                    if k.lower() not in (b"content-length", b"transfer-encoding")
+                ]
+                new_headers.append((b"content-length", str(len(new_body)).encode("ascii")))
+                scope = dict(scope, headers=new_headers)
+        elif (
+            path in _MODEL_GRANT_PATHS
+            and body
+            and b'"models"' in body
+            and any(needle in body for needle in self._route_needles)
+        ):
+            try:
+                payload = json.loads(body)
+                if isinstance(payload, dict) and isinstance(payload.get("models"), list):
+                    orig_models = payload["models"]
+                    expanded: List[str] = []
+                    seen = set()
+                    changed = False
+                    for m in orig_models:
+                        if isinstance(m, str) and m not in seen:
+                            expanded.append(m)
+                            seen.add(m)
+                        if isinstance(m, str) and m in self.path_routes:
+                            for target in self.path_routes[m].values():
+                                if isinstance(target, str) and target not in seen:
+                                    expanded.append(target)
+                                    seen.add(target)
+                                    changed = True
+                    if changed:
+                        payload["models"] = expanded
+                        new_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                        new_headers = [
+                            (k, v) for k, v in scope.get("headers", [])
+                            if k.lower() not in (b"content-length", b"transfer-encoding")
+                        ]
+                        new_headers.append((b"content-length", str(len(new_body)).encode("ascii")))
+                        scope = dict(scope, headers=new_headers)
+            except Exception:
+                new_body = body
+        return scope, new_body
+
+    async def _read_and_rewrite_body(self, path: str, scope: dict, receive) -> Tuple[dict, bytes]:
+        chunks: List[bytes] = []
+        while True:
+            msg = await receive()
+            chunk = msg.get("body", b"")
+            if chunk:
+                chunks.append(chunk)
+            if not msg.get("more_body", False):
+                break
+        body = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        return self._rewrite_post_body(path, scope, body)
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -133,72 +341,18 @@ class FJDModelRouterMiddleware:
 
         # 1. Inbound POST path-based model auto-routing & key/team/user grant expansion
         if method == "POST" and self.path_routes and (path in _POST_PATH_KIND or path in _MODEL_GRANT_PATHS):
-            chunks: List[bytes] = []
-            while True:
-                msg = await receive()
-                chunks.append(msg.get("body", b""))
-                if not msg.get("more_body", False):
-                    break
-            body = b"".join(chunks)
-
-            new_body = body
-            if path in _POST_PATH_KIND and body and b'"model"' in body:
-                kind = _POST_PATH_KIND[path]
-                try:
-                    payload = json.loads(body)
-                    if isinstance(payload, dict):
-                        req_model = payload.get("model")
-                        if isinstance(req_model, str) and req_model in self.path_routes:
-                            route_map = self.path_routes[req_model]
-                            target = route_map.get(kind) or route_map.get("default")
-                            if target and target != req_model:
-                                payload["model"] = target
-                                new_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-                                new_headers = [
-                                    (k, v) for k, v in scope.get("headers", [])
-                                    if k.lower() not in (b"content-length", b"transfer-encoding")
-                                ]
-                                new_headers.append((b"content-length", str(len(new_body)).encode("ascii")))
-                                scope = dict(scope, headers=new_headers)
-                except Exception:
-                    new_body = body
-            elif path in _MODEL_GRANT_PATHS and body and b'"models"' in body:
-                try:
-                    payload = json.loads(body)
-                    if isinstance(payload, dict) and isinstance(payload.get("models"), list):
-                        orig_models = payload["models"]
-                        expanded: List[str] = []
-                        seen = set()
-                        changed = False
-                        for m in orig_models:
-                            if isinstance(m, str) and m not in seen:
-                                expanded.append(m)
-                                seen.add(m)
-                            if isinstance(m, str) and m in self.path_routes:
-                                for target in self.path_routes[m].values():
-                                    if isinstance(target, str) and target not in seen:
-                                        expanded.append(target)
-                                        seen.add(target)
-                                        changed = True
-                        if changed:
-                            payload["models"] = expanded
-                            new_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-                            new_headers = [
-                                (k, v) for k, v in scope.get("headers", [])
-                                if k.lower() not in (b"content-length", b"transfer-encoding")
-                            ]
-                            new_headers.append((b"content-length", str(len(new_body)).encode("ascii")))
-                            scope = dict(scope, headers=new_headers)
-                except Exception:
-                    new_body = body
-
-            sent = False
+            # All temporary buffers (chunks, msg, body, payload) go out of scope as soon as
+            # _read_and_rewrite_body returns; pending_body is cleared on first downstream read
+            # so 0 bytes remain pinned during 10-60s SSE streaming responses.
+            scope, pending_body = await self._read_and_rewrite_body(path, scope, receive)
+            holder: List[Optional[bytes]] = [pending_body]
+            del pending_body
 
             async def _replay_receive():
-                nonlocal sent
-                if not sent:
-                    sent = True
-                    return {"type": "http.request", "body": new_body, "more_body": False}
+                data = holder[0]
+                if data is not None:
+                    holder[0] = None
+                    return {"type": "http.request", "body": data, "more_body": False}
                 # Delegate subsequent calls (e.g. Starlette StreamingResponse's
                 # listen_for_disconnect) to the real ASGI receive so SSE streams
                 # are NEVER prematurely aborted!

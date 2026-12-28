@@ -770,3 +770,175 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             out = json.loads(mw._filter_models_json(raw, {"status": 200}).decode("utf-8"))
             ids = [m["id"] for m in out["data"]]
             self.assertEqual(ids, ["deepseek-v4.1-flash", "gpt-image-2", "gpt-image-2.5", "gpt-6-astra-R2602"])
+
+    # 17. DeepSeek tokenizer streaming micro-batching, bounded content-hash LRU, cold pre-screen, and COW sanitize
+    def test_deepseek_tokenizer_streaming_cache_prescreen_and_cow_sanitize(self) -> None:
+        import os
+        from types import SimpleNamespace
+
+        from litellm.proxy.hooks import tencent_maas_adapter as tma
+
+        tma._CHUNK_TOKEN_CACHE.clear()
+        tma._RECENT_TOKEN_ESTS.clear()
+
+        encoded_batches: list[list[str]] = []
+
+        class _FakeTok:
+            def encode_batch_fast(self, texts, add_special_tokens=False):
+                encoded_batches.append(list(texts))
+                # 1 token per 4 chars deterministically
+                return [SimpleNamespace(ids=[0] * max(1, len(t) // 4)) for t in texts]
+
+            def encode(self, *args, **kwargs):
+                raise AssertionError("single-string giant tok.encode() must not be called when encode_batch_fast exists")
+
+        fake_tok = _FakeTok()
+        base_msgs = [{"role": "user", "content": f"msg-{i}-" + ("a" * 20_000)} for i in range(6)]
+        req1 = {"model": "deepseek-v4-flash-anthropic", "messages": base_msgs}
+
+        with patch.object(tma, "_get_deepseek_tokenizer", return_value=fake_tok):
+            # Turn 1 (exact path, safe_threshold=None): chunks split to <=16KB and batched <=4
+            est1 = tma._estimate_input_tokens(req1, chars=120_000)
+            self.assertGreater(est1, 25_000)
+            self.assertTrue(all(len(b) <= 4 for b in encoded_batches))
+            self.assertTrue(all(len(c) <= 16_384 for b in encoded_batches for c in b))
+
+            # Turn 2: append 1 new message -> all 6 historical messages hit LRU cache!
+            encoded_batches.clear()
+            req2 = {
+                "model": "deepseek-v4-flash-anthropic",
+                "messages": base_msgs + [{"role": "user", "content": "brand-new-" + ("b" * 400)}],
+            }
+            est2 = tma._estimate_input_tokens(req2, chars=120_500)
+            self.assertEqual(len(encoded_batches), 1)
+            self.assertEqual(len(encoded_batches[0]), 1)
+            self.assertIn("brand-new-", encoded_batches[0][0])
+            self.assertGreater(est2, est1)
+
+            # Cold giant miss pre-screen: >256KB uncached & safely under safe_threshold -> only <=6 sample slices encoded!
+            tma._CHUNK_TOKEN_CACHE.clear()
+            encoded_batches.clear()
+            cold_msgs = [{"role": "user", "content": f"cold-{i}-" + ("c" * 16_000)} for i in range(30)]
+            cold_req = {"model": "deepseek-v4-flash-anthropic", "messages": cold_msgs}
+            # 30 * 16k = 480k chars -> ~120k toks * 1.12 = ~134k << safe_threshold=900k
+            est_cold = tma._estimate_input_tokens(cold_req, chars=480_000, safe_threshold=900_000)
+            self.assertLess(est_cold, 200_000)
+            self.assertEqual(len(encoded_batches), 1)
+            self.assertLessEqual(len(encoded_batches[0]), 6)
+
+            # Cold giant miss NEAR boundary (est_upper > safe_threshold) -> falls through to exact streaming & populates cache
+            encoded_batches.clear()
+            est_tight = tma._estimate_input_tokens(cold_req, chars=480_000, safe_threshold=100_000)
+            self.assertGreater(est_tight, 100_000)
+            self.assertGreater(len(encoded_batches), 2)
+            self.assertGreaterEqual(len(tma._CHUNK_TOKEN_CACHE), 30)
+
+            # LRU cap enforcement
+            with patch.dict(os.environ, {"TENCENT_MAAS_TOKEN_CACHE_MAX_ENTRIES": "5"}):
+                tma._CHUNK_TOKEN_CACHE.clear()
+                tma._estimate_input_tokens(req1, chars=120_000)
+                self.assertEqual(len(tma._CHUNK_TOKEN_CACHE), 5)
+
+        # Copy-on-write sanitize_messages: 0 allocation for clean messages, strips empty unsigned thinking without mutating input
+        clean_msgs = [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+        self.assertIs(tma.sanitize_messages(clean_msgs), clean_msgs)
+
+        dirty_msgs = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "   "},
+                    {"type": "text", "text": "answer"},
+                ],
+            }
+        ]
+        sanitized = tma.sanitize_messages(dirty_msgs)
+        self.assertIsNot(sanitized, dirty_msgs)
+        self.assertEqual(len(sanitized[0]["content"]), 1)
+        self.assertEqual(sanitized[0]["content"][0]["text"], "answer")
+        # Original caller input remained intact
+        self.assertEqual(len(dirty_msgs[0]["content"]), 2)
+
+    # 18. FJDModelRouterMiddleware: byte-level top-level model routing (0 json.loads) & 0 pinned buffer during streaming
+    async def test_fjd_model_router_byte_fast_path_and_buffer_release(self) -> None:
+        import gc
+        import json
+
+        from litellm.proxy import fjd_model_router as fmr
+
+        captured: list[tuple[dict, bytes]] = []
+        buffer_released_during_stream = False
+
+        async def _dummy_app(scope, receive, send):
+            nonlocal buffer_released_during_stream
+            msg = await receive()
+            raw = msg.get("body", b"")
+            captured.append((scope, raw))
+            # Inspect middleware closure while still inside inner ASGI app (simulating active SSE stream):
+            # receive's closure cell `holder` must already be cleared to [None].
+            if receive.__closure__:
+                for cell in receive.__closure__:
+                    val = cell.cell_contents
+                    if isinstance(val, list) and len(val) == 1 and val[0] is None:
+                        buffer_released_during_stream = True
+            gc.collect()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+        mw = fmr.FJDModelRouterMiddleware(app=_dummy_app)
+
+        async def _run_post(path: str, body: bytes):
+            nonlocal buffer_released_during_stream
+            buffer_released_during_stream = False
+            captured.clear()
+            sent_req = False
+
+            async def _recv():
+                nonlocal sent_req
+                if not sent_req:
+                    sent_req = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def _send(_msg):
+                pass
+
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "headers": [(b"content-length", str(len(body)).encode("ascii"))],
+            }
+            await mw(scope, _recv, _send)
+            return captured[0], buffer_released_during_stream
+
+        # Fast path 1: routed model near start -> rewritten WITHOUT json.loads & buffer released during stream
+        body_msg = json.dumps(
+            {"stream": True, "max_tokens": 1024, "model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": "hi" * 5000}]}
+        ).encode("utf-8")
+        body_other = json.dumps(
+            {"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "compare with deepseek-v4.1-flash"}]}
+        ).encode("utf-8")
+        with patch.object(fmr.json, "loads", side_effect=AssertionError("json.loads must not run on fast path")):
+            (sc, out_body), released = await _run_post("/v1/messages", body_msg)
+            (_, out_other), released2 = await _run_post("/v1/chat/completions", body_other)
+
+        self.assertTrue(released)
+        self.assertEqual(json.loads(out_body)["model"], "deepseek-v4-flash-anthropic")
+        hdrs = dict(sc["headers"])
+        self.assertEqual(int(hdrs[b"content-length"]), len(out_body))
+
+        # Fast path 2: non-routed model even when prompt text mentions "deepseek-v4.1-flash" -> 0 json.loads, untouched!
+        self.assertTrue(released2)
+        self.assertEqual(out_other, body_other)
+
+        # Fallback path: "model" appears AFTER 4KB prefix -> json.loads fallback rewrites cleanly
+        body_late = (
+            '{"messages":[{"role":"user","content":"'
+            + ("x" * 6000)
+            + '"}],"model":"deepseek-v4.1-flash"}'
+        ).encode("utf-8")
+        (sc_late, out_late), released3 = await _run_post("/v1/responses", body_late)
+        self.assertTrue(released3)
+        self.assertEqual(json.loads(out_late)["model"], "deepseek-v4-flash-responses")
+        self.assertEqual(int(dict(sc_late["headers"])[b"content-length"]), len(out_late))

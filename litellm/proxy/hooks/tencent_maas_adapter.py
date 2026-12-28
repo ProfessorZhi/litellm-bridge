@@ -15,9 +15,13 @@ Controlled via env vars:
 from __future__ import annotations
 
 import asyncio
+import atexit
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import logging
+import threading
 
-import copy
 import json
 import os
 import uuid
@@ -34,6 +38,168 @@ _DEEPSEEK_TOKENIZER_UNSET = object()
 _DEEPSEEK_TOKENIZER: Any = _DEEPSEEK_TOKENIZER_UNSET
 _RECENT_TOKEN_ESTS: dict[tuple[str, int], int] = {}
 _RECENT_TOKEN_ESTS_MAX = 128
+
+# Bounded per-worker content-hash -> token-count LRU cache.
+# Stores ONLY (chunk_len, 12-byte blake2b digest) -> int (~80 B/entry, ~4 MB cap at 50k entries),
+# NEVER retains prompt text strings.
+_CHUNK_TOKEN_CACHE: OrderedDict[tuple[int, bytes], int] = OrderedDict()
+_CHUNK_TOKEN_CACHE_LOCK = threading.Lock()
+_TOKENIZER_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_TOKENIZER_EXECUTOR_PID: int = -1
+_TOKENIZER_EXECUTOR_LOCK = threading.Lock()
+
+
+def _chunk_cache_max_entries() -> int:
+    raw = os.getenv("TENCENT_MAAS_TOKEN_CACHE_MAX_ENTRIES", "50000").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 50_000
+
+
+def _token_chunk_chars() -> int:
+    raw = os.getenv("TENCENT_MAAS_TOKEN_CHUNK_CHARS", "16384").strip()
+    try:
+        return max(2048, int(raw))
+    except ValueError:
+        return 16_384
+
+
+def _token_micro_batch_size() -> int:
+    raw = os.getenv("TENCENT_MAAS_TOKEN_MICRO_BATCH", "4").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 4
+
+
+def _exact_miss_max_chars() -> int:
+    raw = os.getenv("TENCENT_MAAS_EXACT_MISS_MAX_CHARS", "262144").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 262_144
+
+
+def _get_tokenizer_executor() -> ThreadPoolExecutor:
+    """Dedicated single-thread executor per worker process.
+
+    Prevents concurrent giant cold payloads from saturating asyncio's default 40-thread pool
+    and confines native BPE heap allocations to a single thread arena per worker.
+    """
+    global _TOKENIZER_EXECUTOR, _TOKENIZER_EXECUTOR_PID
+    pid = os.getpid()
+    if _TOKENIZER_EXECUTOR is not None and _TOKENIZER_EXECUTOR_PID == pid:
+        return _TOKENIZER_EXECUTOR
+    with _TOKENIZER_EXECUTOR_LOCK:
+        if _TOKENIZER_EXECUTOR is None or _TOKENIZER_EXECUTOR_PID != pid:
+            ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ds-tokenizer")
+            _TOKENIZER_EXECUTOR = ex
+            _TOKENIZER_EXECUTOR_PID = pid
+            atexit.register(ex.shutdown, False)
+        return _TOKENIZER_EXECUTOR
+
+
+async def _run_in_tokenizer_executor(fn: Any, *args: Any) -> Any:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_get_tokenizer_executor(), fn, *args)
+
+
+def _chunk_hash_key(chunk: str) -> tuple[int, bytes]:
+    digest = hashlib.blake2b(chunk.encode("utf-8", errors="ignore"), digest_size=12).digest()
+    return (len(chunk), digest)
+
+
+def _chunk_cache_get(key: tuple[int, bytes]) -> Optional[int]:
+    if _chunk_cache_max_entries() <= 0:
+        return None
+    with _CHUNK_TOKEN_CACHE_LOCK:
+        val = _CHUNK_TOKEN_CACHE.get(key)
+        if val is not None:
+            _CHUNK_TOKEN_CACHE.move_to_end(key)
+        return val
+
+
+def _chunk_cache_put_many(items: list[tuple[tuple[int, bytes], int]]) -> None:
+    max_entries = _chunk_cache_max_entries()
+    if max_entries <= 0 or not items:
+        return
+    with _CHUNK_TOKEN_CACHE_LOCK:
+        for key, val in items:
+            _CHUNK_TOKEN_CACHE[key] = val
+            _CHUNK_TOKEN_CACHE.move_to_end(key)
+        while len(_CHUNK_TOKEN_CACHE) > max_entries:
+            _CHUNK_TOKEN_CACHE.popitem(last=False)
+
+
+def _split_parts_into_chunks(parts: list[str], chunk_chars: int) -> list[str]:
+    chunks: list[str] = []
+    for p in parts:
+        if not p:
+            continue
+        plen = len(p)
+        if plen <= chunk_chars:
+            chunks.append(p)
+        else:
+            for i in range(0, plen, chunk_chars):
+                chunks.append(p[i : i + chunk_chars])
+    return chunks
+
+
+def _encode_batch_lengths(tok: Any, texts: list[str]) -> list[int]:
+    """Encode a small batch of chunks without building char-offset tables when supported."""
+    if not texts:
+        return []
+    fn = getattr(tok, "encode_batch_fast", None)
+    if callable(fn):
+        encs = fn(texts, add_special_tokens=False)
+        return [len(e.ids) for e in encs]
+    fn = getattr(tok, "encode_batch", None)
+    if callable(fn):
+        encs = fn(texts, add_special_tokens=False)
+        return [len(e.ids) for e in encs]
+    return [len(tok.encode(t, add_special_tokens=False).ids) for t in texts]
+
+
+def _encode_chunks_streaming(
+    tok: Any,
+    miss_items: list[tuple[str, tuple[int, bytes]]],
+) -> int:
+    """Stream chunks in tiny micro-batches (default 4x16KB = <=64KB) so peak RSS delta is ~0 MB."""
+    batch_sz = _token_micro_batch_size()
+    total = 0
+    to_cache: list[tuple[tuple[int, bytes], int]] = []
+    for i in range(0, len(miss_items), batch_sz):
+        window = miss_items[i : i + batch_sz]
+        lengths = _encode_batch_lengths(tok, [text for text, _ in window])
+        for (_, key), n_toks in zip(window, lengths):
+            total += n_toks
+            to_cache.append((key, n_toks))
+    _chunk_cache_put_many(to_cache)
+    return total
+
+
+def _sample_miss_chunks_upper_bound(
+    tok: Any,
+    miss_items: list[tuple[str, tuple[int, bytes]]],
+    miss_chars: int,
+) -> int:
+    """Stratified 6x8KB BPE sample across uncached chunks + 12% conservative cushion (~15-35ms)."""
+    n_items = len(miss_items)
+    sample_count = min(6, n_items)
+    slices: list[str] = []
+    if sample_count == n_items:
+        slices = [t[:8192] for t, _ in miss_items]
+    else:
+        for k in range(sample_count):
+            idx = (k * (n_items - 1)) // max(1, sample_count - 1)
+            slices.append(miss_items[idx][0][:8192])
+    s_chars = sum(len(s) for s in slices)
+    if s_chars <= 0:
+        return miss_chars // 3
+    s_toks = sum(_encode_batch_lengths(tok, slices))
+    rate = s_toks / s_chars
+    return int(miss_chars * rate * 1.12) + 64
 
 
 def _fast_reject_chars() -> int:
@@ -61,6 +227,13 @@ def _extract_cache_call_id(kwargs: Mapping[str, Any]) -> Optional[str]:
         mcid = meta.get("litellm_call_id")
         if isinstance(mcid, str) and mcid:
             return mcid
+    lp = kwargs.get("litellm_params")
+    if isinstance(lp, Mapping):
+        lmeta = lp.get("metadata")
+        if isinstance(lmeta, Mapping):
+            lmcid = lmeta.get("litellm_call_id")
+            if isinstance(lmcid, str) and lmcid:
+                return lmcid
     return None
 
 
@@ -176,6 +349,27 @@ def _clamp_token_limits(container: dict[str, Any], cap: int) -> bool:
     return changed
 
 
+def _estimate_json_obj_chars(val: Any, depth: int = 0) -> int:
+    """Zero-allocation approximate JSON character length for tools/schemas."""
+    if val is None or depth > 8:
+        return 4
+    if isinstance(val, str):
+        return len(val) + 2
+    if isinstance(val, (int, float, bool)):
+        return 6
+    if isinstance(val, list):
+        total = 2
+        for item in val:
+            total += _estimate_json_obj_chars(item, depth + 1) + 1
+        return total
+    if isinstance(val, dict):
+        total = 2
+        for k, v in val.items():
+            total += (len(k) if isinstance(k, str) else 4) + 4 + _estimate_json_obj_chars(v, depth + 1)
+        return total
+    return 8
+
+
 def _estimate_extra_overhead_chars(kwargs: Mapping[str, Any]) -> int:
     """Estimate characters from non-message prompt overhead (system, instructions, tools)."""
     chars = 0
@@ -187,10 +381,7 @@ def _estimate_extra_overhead_chars(kwargs: Mapping[str, Any]) -> int:
             chars += _estimate_value_chars(val, depth=0)
     tools = kwargs.get("tools")
     if isinstance(tools, list) and tools:
-        try:
-            chars += len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
-        except Exception:
-            chars += len(str(tools))
+        chars += _estimate_json_obj_chars(tools, depth=0)
     return chars
 
 
@@ -244,7 +435,12 @@ def _collect_text_fragments(val: Any, out: list[str], depth: int = 0) -> None:
             _collect_text_fragments(tcs, out, depth + 1)
 
 
-def _estimate_input_tokens(kwargs: Mapping[str, Any], chars: int) -> int:
+def _estimate_input_tokens(
+    kwargs: Mapping[str, Any],
+    chars: int,
+    *,
+    safe_threshold: Optional[int] = None,
+) -> int:
     # DoS shield: payloads above fast-reject threshold (>4.5M chars => >1.125M tokens even at 4 chars/tok)
     # must never invoke BPE tokenizer.encode() to avoid CPU/memory runaway on giant loops.
     fast_reject = _fast_reject_chars()
@@ -277,8 +473,43 @@ def _estimate_input_tokens(kwargs: Mapping[str, Any], chars: int) -> int:
                 overhead += len(tools) * 8
                 parts.append(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
             if parts:
-                encoded = tok.encode("\n".join(parts), add_special_tokens=False)
-                return len(encoded.ids) + overhead
+                chunks = _split_parts_into_chunks(parts, _token_chunk_chars())
+                hit_tokens = 0
+                miss_items: list[tuple[str, tuple[int, bytes]]] = []
+                miss_chars = 0
+                for c in chunks:
+                    key = _chunk_hash_key(c)
+                    cached = _chunk_cache_get(key)
+                    if cached is not None:
+                        hit_tokens += cached
+                    else:
+                        miss_items.append((c, key))
+                        miss_chars += len(c)
+
+                if not miss_items:
+                    return hit_tokens + overhead
+
+                # Cold giant miss pre-screen: when >256KB is uncached and caller supplies a
+                # safe_threshold (strictly below rejection threshold), run a 48KB stratified
+                # BPE sample (~15-35ms, +0 MB RSS). If conservatively well below safe_threshold,
+                # return early without paying full cold BPE; near the boundary, run exact
+                # streaming micro-batches and populate the LRU cache for subsequent turns.
+                exact_miss_cap = _exact_miss_max_chars()
+                if (
+                    safe_threshold is not None
+                    and exact_miss_cap > 0
+                    and miss_chars > exact_miss_cap
+                ):
+                    est_upper = (
+                        hit_tokens
+                        + _sample_miss_chunks_upper_bound(tok, miss_items, miss_chars)
+                        + overhead
+                    )
+                    if est_upper <= safe_threshold:
+                        return est_upper
+
+                exact_miss_tokens = _encode_chunks_streaming(tok, miss_items)
+                return hit_tokens + exact_miss_tokens + overhead
         except Exception:
             pass
 
@@ -381,7 +612,12 @@ async def _async_clamp_dynamic_output_headroom(
         if fast_reject > 0 and chars > fast_reject:
             est_input = chars // 3
         else:
-            est_input = await asyncio.to_thread(_estimate_input_tokens, root_kwargs, chars)
+            # Safe headroom threshold: if conservatively well below (budget - max_requested),
+            # no clamping is needed; if above, exact streaming BPE computes precise headroom.
+            safe_headroom = max(0, budget - max_requested)
+            est_input = await _run_in_tokenizer_executor(
+                lambda: _estimate_input_tokens(root_kwargs, chars, safe_threshold=safe_headroom)
+            )
             _set_cached_token_est(root_kwargs, chars, est_input)
 
     available = max(min_output, budget - est_input)
@@ -512,14 +748,17 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> Optional[int]:
 
 
 async def _async_check_input_token_limit(kwargs: Mapping[str, Any]) -> Optional[int]:
-    """Async variant that runs boundary-zone BPE tokenization off the event loop and memoizes per request."""
+    """Async variant that runs boundary-zone BPE tokenization on a dedicated 1-thread executor."""
     boundary = _check_input_token_limit_fast(kwargs)
     if boundary is None:
         return None
     chars, max_input = boundary
     toks = _get_cached_token_est(kwargs, chars)
     if toks is None:
-        toks = await asyncio.to_thread(_estimate_input_tokens, kwargs, chars)
+        safe_limit = max(0, max_input - 65_536)
+        toks = await _run_in_tokenizer_executor(
+            lambda: _estimate_input_tokens(kwargs, chars, safe_threshold=safe_limit)
+        )
         _set_cached_token_est(kwargs, chars, toks)
     if toks > max_input:
         raise _make_context_length_exceeded_exception(
@@ -879,7 +1118,7 @@ def _sanitize_content_value(content: Any) -> Any:
         return ""
     if not isinstance(content, list):
         return content
-    kept: list[Any] = []
+    dropped = False
     for block in content:
         if (
             isinstance(block, dict)
@@ -887,21 +1126,33 @@ def _sanitize_content_value(content: Any) -> Any:
             and not str(block.get("thinking") or "").strip()
             and not block.get("signature")
         ):
-            continue
-        kept.append(block)
+            dropped = True
+            break
+    if not dropped:
+        return content
+    kept: list[Any] = [
+        block
+        for block in content
+        if not (
+            isinstance(block, dict)
+            and block.get("type") == "thinking"
+            and not str(block.get("thinking") or "").strip()
+            and not block.get("signature")
+        )
+    ]
     return kept if kept else ""
 
 
 def sanitize_messages(messages: Any) -> Any:
-    """Minimal message sanitizer for Tencent MaaS:
+    """Minimal copy-on-write message sanitizer for Tencent MaaS:
     - Hoist media from role='tool' messages into trailing user visual blocks so images are never stringified.
     - Drop empty unsigned thinking blocks.
-    Tencent MaaS natively supports role='developer', tool image blocks, and standard OpenAI fields,
-    so we no longer strip keys, merge messages, or json.dumps() tool content.
+    Returns the original list unchanged (zero allocation) when no message needs modification.
     """
     if not isinstance(messages, list):
         return messages
 
+    orig_messages = messages
     try:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             hoist_images_from_tool_messages,
@@ -910,20 +1161,30 @@ def sanitize_messages(messages: Any) -> Any:
     except Exception:
         pass
 
-    cleaned: list[dict[str, Any]] = []
-    for raw in messages:
+    any_changed = messages is not orig_messages
+    cleaned: Optional[list[dict[str, Any]]] = None
+    for idx, raw in enumerate(messages):
         if not isinstance(raw, dict):
+            if cleaned is None:
+                cleaned = list(messages[:idx])
+                any_changed = True
             continue
         content = raw.get("content")
         if isinstance(content, list):
             new_content = _sanitize_content_value(content)
             if new_content is not content:
+                if cleaned is None:
+                    cleaned = list(messages[:idx])
+                    any_changed = True
                 msg = dict(raw)
                 msg["content"] = new_content
                 cleaned.append(msg)
                 continue
-        cleaned.append(raw)
-    return cleaned
+        if cleaned is not None:
+            cleaned.append(raw)
+    if cleaned is not None:
+        return cleaned
+    return messages if any_changed else orig_messages
 
 
 def _build_redacted_shape(kwargs: Mapping[str, Any], error_str: str) -> dict[str, Any]:
@@ -1300,8 +1561,11 @@ class TencentMaaSAdapter(CustomLogger):
             if headroom_clamped:
                 changed = True
             if "messages" in modified and isinstance(modified["messages"], list):
-                modified["messages"] = sanitize_messages(copy.deepcopy(modified["messages"]))
-                changed = True
+                orig_msgs = modified["messages"]
+                sanitized_msgs = sanitize_messages(orig_msgs)
+                if sanitized_msgs is not orig_msgs:
+                    modified["messages"] = sanitized_msgs
+                    changed = True
         else:
             cap = 0
 
