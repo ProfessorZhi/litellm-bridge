@@ -372,7 +372,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_clamp_dynamic_output_headroom(short_req, short_req))
         self.assertEqual(short_req["max_tokens"], 384000)
 
-        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 8192) clamps to remaining headroom
+        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 24576) clamps to remaining headroom
         long_text = "x" * 2_100_000
         long_req = {
             "model": "deepseek-v4-flash-openai",
@@ -382,9 +382,18 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         }
         with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=750_000):
             self.assertTrue(_clamp_dynamic_output_headroom(long_req, long_req))
-        expected_avail = 1_048_576 - 8_192 - 750_000
+        expected_avail = 1_048_576 - 24_576 - 750_000
         self.assertEqual(long_req["max_tokens"], expected_avail)
         self.assertEqual(long_req["max_output_tokens"], expected_avail)
+
+        # Omitted max_tokens with dense 666K-token prompt injects bounded max_tokens to avoid Tencent 384K default 400001
+        implicit_req = {
+            "model": "deepseek-v4-flash-openai",
+            "messages": [{"role": "user", "content": "中" * 1_100_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=666_473):
+            self.assertTrue(_clamp_dynamic_output_headroom(implicit_req, implicit_req, allow_implicit=True))
+        self.assertEqual(implicit_req["max_tokens"], 1_048_576 - 24_576 - 666_473)
 
         # Very large prompt respects minimum output floor (4096) and keeps thinking.budget_tokens < max_tokens
         huge_req = {
@@ -420,6 +429,37 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         ):
             est = _estimate_input_tokens(req, chars)
         self.assertGreaterEqual(est, 30_100)
+
+        # Anthropic tool_use.input arbitrary keys (old_string/new_string/command) must be counted in both chars & BPE
+        tool_use_req = {
+            "model": "deepseek-v4-pro-anthropic",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "Edit",
+                            "input": {
+                                "file_path": "/src/gateway.py",
+                                "old_string": "alpha " * 10_000,
+                                "new_string": "beta " * 10_000,
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        tu_chars = _estimate_request_chars(tool_use_req)
+        self.assertGreaterEqual(tu_chars, 110_000)
+        from litellm.proxy.hooks.tencent_maas_adapter import _collect_text_fragments
+        frags: list[str] = []
+        _collect_text_fragments(tool_use_req["messages"], frags)
+        joined = "".join(frags)
+        self.assertIn("alpha ", joined)
+        self.assertIn("beta ", joined)
+        self.assertIn("/src/gateway.py", joined)
 
         oversized = {
             "model": "deepseek-v4-flash-anthropic",
@@ -525,11 +565,37 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             modified = await tencent_maas_adapter.async_pre_call_deployment_hook(boundary_req, "acompletion")
             self.assertEqual(mock_est.call_count, 1)
             self.assertIsNotNone(modified)
-            expected_avail = 1_048_576 - 8_192 - 850_000
+            expected_avail = 1_048_576 - 24_576 - 850_000
             self.assertEqual(modified["max_tokens"], expected_avail)
             self.assertEqual(modified["optional_params"]["max_tokens"], expected_avail)
 
-        # Tier 4: Post-call failure fallback translates Tencent 1214 400001 on large DeepSeek payloads only
+        # Tier 4: Post-call failure fallback translates Tencent 1214 400001 on large DeepSeek payloads,
+        # AND both singular ("which exceeds the model context limit") & plural ("exceed the model context limit")
+        # Anthropic/DeepSeek context-limit errors regardless of payload size.
+        err_400001_exceeds_anthropic = RuntimeError(
+            'litellm.BadRequestError: AnthropicException - {"type":"error","error":{"type":"invalid_request_error",'
+            '"code":"400001","message":"Input tokens (1017709) plus max_tokens (32000) total 1049709, which exceeds the '
+            'model context limit 1048576. Please shorten the input messages or reduce max_tokens.","message_zh":"输入 '
+            'token (1017709) 加上 max_tokens (32000) 合计 1049709, 超出模型上下文上限 1048576。"}}'
+        )
+        override_anthropic = await tencent_maas_adapter.async_post_call_failure_hook(
+            {"model": "deepseek-v4-pro-anthropic"}, err_400001_exceeds_anthropic, None
+        )
+        self.assertIsInstance(override_anthropic, ProxyException)
+        self.assertIn("prompt is too long", str(override_anthropic.message).lower())
+        self.assertIn("context_length_exceeded", str(override_anthropic.to_dict()))
+
+        err_exceeds_deepseek = RuntimeError(
+            "litellm.BadRequestError: DeepseekException - Input tokens (666473) plus max_tokens (384000) "
+            "total 1050473, which exceeds the model context limit 1048576. Please shorten the input messages."
+        )
+        override_ds = await tencent_maas_adapter.async_post_call_failure_hook(
+            {"model": "deepseek-v4-flash-openai"}, err_exceeds_deepseek, None
+        )
+        self.assertIsInstance(override_ds, ProxyException)
+        self.assertIn("prompt is too long", str(override_ds.message).lower())
+        self.assertIn("context_length_exceeded", str(override_ds.to_dict()))
+
         err_400001 = RuntimeError(
             "Error code: 400 - {'error': {'message': 'The request was rejected by an internal MaaS component.', 'code': '400001'}}"
         )

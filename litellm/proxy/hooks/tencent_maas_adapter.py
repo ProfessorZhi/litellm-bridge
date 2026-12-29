@@ -434,6 +434,26 @@ def _estimate_request_chars(kwargs: Mapping[str, Any]) -> int:
     return chars
 
 
+def _collect_json_strings(val: Any, out: list[str], depth: int = 0) -> None:
+    """Walk arbitrary JSON structures (e.g. Anthropic tool_use.input dicts) without json.dumps."""
+    if val is None or depth > 8:
+        return
+    if isinstance(val, str):
+        if val:
+            out.append(val)
+        return
+    if isinstance(val, list):
+        for item in val:
+            _collect_json_strings(item, out, depth + 1)
+        return
+    if isinstance(val, dict):
+        for k, v in val.items():
+            if isinstance(k, str) and k:
+                out.append(k)
+            if v is not None:
+                _collect_json_strings(v, out, depth + 1)
+
+
 def _collect_text_fragments(val: Any, out: list[str], depth: int = 0) -> None:
     if val is None or depth > 6:
         return
@@ -458,11 +478,13 @@ def _collect_text_fragments(val: Any, out: list[str], depth: int = 0) -> None:
             "summary",
             "input_text",
             "output_text",
-            "input",
         ):
             v = val.get(key)
             if v is not None:
                 _collect_text_fragments(v, out, depth + 1)
+        inp = val.get("input")
+        if inp is not None:
+            _collect_json_strings(inp, out, depth=0)
         fn = val.get("function")
         if isinstance(fn, dict):
             _collect_text_fragments(fn.get("name"), out, depth + 1)
@@ -584,7 +606,17 @@ def _estimate_input_tokens(
     return chars // 3
 
 
-def _resolve_headroom_params(container: Mapping[str, Any]) -> Optional[tuple[int, int, int]]:
+def _implicit_max_output_tokens() -> int:
+    raw = os.getenv("TENCENT_MAAS_IMPLICIT_MAX_OUTPUT_TOKENS", "384000").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 384000
+
+
+def _resolve_headroom_params(
+    container: Mapping[str, Any], *, allow_implicit: bool = False
+) -> Optional[tuple[int, int, int, bool]]:
     try:
         ctx_window = int(os.getenv("TENCENT_MAAS_CONTEXT_WINDOW", "1048576").strip())
     except ValueError:
@@ -593,9 +625,9 @@ def _resolve_headroom_params(container: Mapping[str, Any]) -> Optional[tuple[int
         return None
 
     try:
-        margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "8192").strip())
+        margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "24576").strip())
     except ValueError:
-        margin = 8192
+        margin = 24576
     try:
         min_output = int(os.getenv("TENCENT_MAAS_MIN_OUTPUT_TOKENS", "4096").strip())
     except ValueError:
@@ -606,13 +638,40 @@ def _resolve_headroom_params(container: Mapping[str, Any]) -> Optional[tuple[int
         (val for k in requested_keys if isinstance((val := container.get(k)), int) and val > 0),
         default=0,
     )
+    is_implicit = False
     if max_requested <= 0:
-        return None
+        if not allow_implicit:
+            return None
+        implicit = _implicit_max_output_tokens()
+        if implicit <= 0:
+            return None
+        max_requested = implicit
+        is_implicit = True
 
     budget = ctx_window - max(margin, 0)
     if budget <= min_output:
         return None
-    return budget, min_output, max_requested
+    return budget, min_output, max_requested, is_implicit
+
+
+def _apply_headroom_limit(
+    container: dict[str, Any],
+    root_kwargs: Mapping[str, Any],
+    available: int,
+    *,
+    is_implicit: bool,
+) -> bool:
+    if not is_implicit:
+        return _clamp_token_limits(container, available)
+    # Upstream Tencent MaaS defaults omitted max_tokens to 384,000; inject an explicit
+    # bounded output limit when input + 384,000 would exceed the 1 MiB context window.
+    target_key = (
+        "max_output_tokens"
+        if "input" in root_kwargs and "messages" not in root_kwargs
+        else "max_tokens"
+    )
+    container[target_key] = available
+    return True
 
 
 def _clamp_dynamic_output_headroom(
@@ -620,16 +679,17 @@ def _clamp_dynamic_output_headroom(
     root_kwargs: Mapping[str, Any],
     *,
     precomputed_est_input: Optional[int] = None,
+    allow_implicit: bool = False,
 ) -> bool:
     # Temporary workaround for upstream strict (input + max_tokens > 1Mi) 400001 rejection;
     # remove once upstream restores automatic max_tokens clamping or standard context errors.
-    params = _resolve_headroom_params(container)
+    params = _resolve_headroom_params(container, allow_implicit=allow_implicit)
     if params is None:
         return False
-    budget, min_output, max_requested = params
+    budget, min_output, max_requested, is_implicit = params
 
     chars = _estimate_request_chars(root_kwargs)
-    if (chars // 2) + max_requested <= budget:
+    if ((chars * 3) // 4) + max_requested <= budget:
         return False
 
     est_input = (
@@ -641,7 +701,7 @@ def _clamp_dynamic_output_headroom(
     if max_requested <= available:
         return False
 
-    return _clamp_token_limits(container, available)
+    return _apply_headroom_limit(container, root_kwargs, available, is_implicit=is_implicit)
 
 
 async def _async_clamp_dynamic_output_headroom(
@@ -649,14 +709,15 @@ async def _async_clamp_dynamic_output_headroom(
     root_kwargs: Mapping[str, Any],
     *,
     precomputed_est_input: Optional[int] = None,
+    allow_implicit: bool = False,
 ) -> tuple[bool, Optional[int]]:
-    params = _resolve_headroom_params(container)
+    params = _resolve_headroom_params(container, allow_implicit=allow_implicit)
     if params is None or not _is_dynamic_headroom_enabled():
         return False, precomputed_est_input
-    budget, min_output, max_requested = params
+    budget, min_output, max_requested, is_implicit = params
 
     chars = _estimate_request_chars(root_kwargs)
-    if (chars // 2) + max_requested <= budget:
+    if ((chars * 3) // 4) + max_requested <= budget:
         return False, precomputed_est_input
 
     est_input = precomputed_est_input
@@ -679,7 +740,7 @@ async def _async_clamp_dynamic_output_headroom(
     if max_requested <= available:
         return False, est_input
 
-    clamped = _clamp_token_limits(container, available)
+    clamped = _apply_headroom_limit(container, root_kwargs, available, is_implicit=is_implicit)
     if clamped:
         _inc_patch_event("tencent_maas_adapter", "headroom_clamped")
     return clamped, est_input
@@ -713,6 +774,9 @@ def _estimate_value_chars(val: Any, depth: int = 0) -> int:
             v = val.get(key)
             if v is not None:
                 total += _estimate_value_chars(v, depth + 1)
+        inp = val.get("input")
+        if inp is not None:
+            total += _estimate_json_obj_chars(inp, depth=0)
         fn = val.get("function")
         if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
             total += len(fn["arguments"])
@@ -1634,8 +1698,16 @@ class TencentMaaSAdapter(CustomLogger):
             cap = _max_completion_tokens_cap(modified)
             if _clamp_token_limits(modified, cap):
                 changed = True
+            opt_existing = modified.get("optional_params")
+            has_opt_limit = isinstance(opt_existing, Mapping) and any(
+                isinstance(opt_existing.get(k), int) and opt_existing.get(k, 0) > 0
+                for k in ("max_completion_tokens", "max_tokens", "max_output_tokens")
+            )
             headroom_clamped, est_input = await _async_clamp_dynamic_output_headroom(
-                modified, modified, precomputed_est_input=est_input
+                modified,
+                modified,
+                precomputed_est_input=est_input,
+                allow_implicit=not has_opt_limit,
             )
             if headroom_clamped:
                 changed = True
@@ -1718,17 +1790,19 @@ class TencentMaaSAdapter(CustomLogger):
             and (_is_tencent_maas(request_data) or _is_domestic_non_openai(request_data))
             and _estimate_request_chars(request_data) >= _400001_fallback_min_chars()
         )
+        has_ctx_phrase = (
+            "exceed the model context limit" in err_lower
+            or "exceeds the model context limit" in err_lower
+            or "model context limit" in err_lower
+            or "maximum context length" in err_lower
+            or "context_length_exceeded" in err_lower
+            or "超出模型上下文上限" in err_str
+        )
         is_maas_ctx = (
-            (
-                "400001" in err_str
-                or "400001" in err_code
-                or "exceed the model context limit" in err_lower
-            )
-            and (
-                "exceed the model context limit" in err_lower
-                or "maximum context length" in err_lower
-                or "context_length_exceeded" in err_lower
-            )
+            ("400001" in err_str or "400001" in err_code) and has_ctx_phrase
+        ) or (
+            "exceed the model context limit" in err_lower
+            or "exceeds the model context limit" in err_lower
         ) or (
             "413001" in err_str
             or "413001" in err_code
