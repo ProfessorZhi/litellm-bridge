@@ -24,6 +24,7 @@ import threading
 
 import json
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,6 +33,22 @@ from typing import Any, Mapping, Optional
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.utils import CallTypes
+
+try:
+    from litellm.proxy.fjd_patch_metrics import (
+        inc_patch_event as _inc_patch_event,
+        observe_patch_duration as _observe_patch_duration,
+        set_tokenizer_cache_entries as _set_tokenizer_cache_entries,
+    )
+except Exception:
+    def _inc_patch_event(patch: str, event: str, amount: int = 1) -> None:  # type: ignore[misc]
+        pass
+
+    def _observe_patch_duration(patch: str, stage: str, elapsed_seconds: float) -> None:  # type: ignore[misc]
+        pass
+
+    def _set_tokenizer_cache_entries(count: int) -> None:  # type: ignore[misc]
+        pass
 
 _CST = timezone(timedelta(hours=8))
 _DEEPSEEK_TOKENIZER_UNSET = object()
@@ -120,6 +137,24 @@ def _chunk_cache_get(key: tuple[int, bytes]) -> Optional[int]:
         return val
 
 
+def _is_tokenizer_enabled() -> bool:
+    return os.getenv("TENCENT_MAAS_TOKENIZER_ENABLED", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _is_dynamic_headroom_enabled() -> bool:
+    return os.getenv("TENCENT_MAAS_DYNAMIC_HEADROOM_ENABLED", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _chunk_cache_put_many(items: list[tuple[tuple[int, bytes], int]]) -> None:
     max_entries = _chunk_cache_max_entries()
     if max_entries <= 0 or not items:
@@ -130,6 +165,8 @@ def _chunk_cache_put_many(items: list[tuple[tuple[int, bytes], int]]) -> None:
             _CHUNK_TOKEN_CACHE.move_to_end(key)
         while len(_CHUNK_TOKEN_CACHE) > max_entries:
             _CHUNK_TOKEN_CACHE.popitem(last=False)
+        cache_len = len(_CHUNK_TOKEN_CACHE)
+    _set_tokenizer_cache_entries(cache_len)
 
 
 def _split_parts_into_chunks(parts: list[str], chunk_chars: int) -> list[str]:
@@ -445,11 +482,17 @@ def _estimate_input_tokens(
     # must never invoke BPE tokenizer.encode() to avoid CPU/memory runaway on giant loops.
     fast_reject = _fast_reject_chars()
     if fast_reject > 0 and chars > fast_reject:
+        _inc_patch_event("tencent_maas_adapter", "tok_fast_reject")
+        return chars // 3
+
+    if not _is_tokenizer_enabled():
+        _inc_patch_event("tencent_maas_adapter", "tok_disabled_fallback")
         return chars // 3
 
     tok = _get_deepseek_tokenizer()
     if tok is not None:
         try:
+            t_tok0 = time.perf_counter()
             parts: list[str] = []
             overhead = 0
             messages = kwargs.get("messages")
@@ -475,6 +518,7 @@ def _estimate_input_tokens(
             if parts:
                 chunks = _split_parts_into_chunks(parts, _token_chunk_chars())
                 hit_tokens = 0
+                hit_count = 0
                 miss_items: list[tuple[str, tuple[int, bytes]]] = []
                 miss_chars = 0
                 for c in chunks:
@@ -482,11 +526,18 @@ def _estimate_input_tokens(
                     cached = _chunk_cache_get(key)
                     if cached is not None:
                         hit_tokens += cached
+                        hit_count += 1
                     else:
                         miss_items.append((c, key))
                         miss_chars += len(c)
 
+                if hit_count:
+                    _inc_patch_event("tencent_maas_adapter", "tok_cache_hit", hit_count)
+                if miss_items:
+                    _inc_patch_event("tencent_maas_adapter", "tok_cache_miss", len(miss_items))
+
                 if not miss_items:
+                    _observe_patch_duration("tencent_maas_adapter", "tokenizer_exact", time.perf_counter() - t_tok0)
                     return hit_tokens + overhead
 
                 # Cold giant miss pre-screen: when >256KB is uncached and caller supplies a
@@ -506,9 +557,13 @@ def _estimate_input_tokens(
                         + overhead
                     )
                     if est_upper <= safe_threshold:
+                        _inc_patch_event("tencent_maas_adapter", "tok_prescreen_skip")
+                        _observe_patch_duration("tencent_maas_adapter", "tokenizer_prescreen", time.perf_counter() - t_tok0)
                         return est_upper
 
+                _inc_patch_event("tencent_maas_adapter", "tok_exact_run")
                 exact_miss_tokens = _encode_chunks_streaming(tok, miss_items)
+                _observe_patch_duration("tencent_maas_adapter", "tokenizer_exact", time.perf_counter() - t_tok0)
                 return hit_tokens + exact_miss_tokens + overhead
         except Exception:
             pass
@@ -596,7 +651,7 @@ async def _async_clamp_dynamic_output_headroom(
     precomputed_est_input: Optional[int] = None,
 ) -> tuple[bool, Optional[int]]:
     params = _resolve_headroom_params(container)
-    if params is None:
+    if params is None or not _is_dynamic_headroom_enabled():
         return False, precomputed_est_input
     budget, min_output, max_requested = params
 
@@ -624,7 +679,10 @@ async def _async_clamp_dynamic_output_headroom(
     if max_requested <= available:
         return False, est_input
 
-    return _clamp_token_limits(container, available), est_input
+    clamped = _clamp_token_limits(container, available)
+    if clamped:
+        _inc_patch_event("tencent_maas_adapter", "headroom_clamped")
+    return clamped, est_input
 
 
 
@@ -1466,20 +1524,24 @@ class TencentMaaSAdapter(CustomLogger):
     ) -> dict:
         if not _is_enabled():
             return data
-        _rewrite_anthropic_openai_alias(data, call_type)
-        _rewrite_responses_openai_alias(data, call_type, user_api_key_dict)
-        _rewrite_deepseek_default_search_alias(data, call_type, user_api_key_dict)
-        _ensure_json_keyword_if_needed(data)
-        _rewrite_codex_compaction_input(data)
-        _guard_codex_browser_complete(data, call_type)
-        if _is_domestic_non_openai(data):
-            _strip_unsupported_params(data, _DOMESTIC_UNSUPPORTED_PARAMS)
-        if _is_sol_or_basispoints(data) and str(call_type or "").lower().startswith("anthropic_messages"):
-            _sanitize_tools_in_container(data)
-        model_name = str(data.get("model") or "").lower()
-        if any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro")):
-            await _async_check_input_token_limit(data)
-        return data
+        t0 = time.perf_counter()
+        try:
+            _rewrite_anthropic_openai_alias(data, call_type)
+            _rewrite_responses_openai_alias(data, call_type, user_api_key_dict)
+            _rewrite_deepseek_default_search_alias(data, call_type, user_api_key_dict)
+            _ensure_json_keyword_if_needed(data)
+            _rewrite_codex_compaction_input(data)
+            _guard_codex_browser_complete(data, call_type)
+            if _is_domestic_non_openai(data):
+                _strip_unsupported_params(data, _DOMESTIC_UNSUPPORTED_PARAMS)
+            if _is_sol_or_basispoints(data) and str(call_type or "").lower().startswith("anthropic_messages"):
+                _sanitize_tools_in_container(data)
+            model_name = str(data.get("model") or "").lower()
+            if any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro")):
+                await _async_check_input_token_limit(data)
+            return data
+        finally:
+            _observe_patch_duration("tencent_maas_adapter", "pre_call_hook", time.perf_counter() - t0)
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -1541,6 +1603,23 @@ class TencentMaaSAdapter(CustomLogger):
         if not (is_maas or is_domestic or is_sol):
             return None
 
+        t0 = time.perf_counter()
+        try:
+            return await self._run_pre_call_deployment_hook(
+                kwargs, call_type, is_maas=is_maas, is_domestic=is_domestic, is_sol=is_sol
+            )
+        finally:
+            _observe_patch_duration("tencent_maas_adapter", "deployment_hook", time.perf_counter() - t0)
+
+    async def _run_pre_call_deployment_hook(
+        self,
+        kwargs: dict[str, Any],
+        call_type: Optional[CallTypes],
+        *,
+        is_maas: bool,
+        is_domestic: bool,
+        is_sol: bool,
+    ) -> Optional[dict[str, Any]]:
         est_input: Optional[int] = None
         if is_maas:
             est_input = await _async_check_input_token_limit(kwargs)
@@ -1566,6 +1645,9 @@ class TencentMaaSAdapter(CustomLogger):
                 if sanitized_msgs is not orig_msgs:
                     modified["messages"] = sanitized_msgs
                     changed = True
+                    _inc_patch_event("tencent_maas_adapter", "sanitize_mutated")
+                else:
+                    _inc_patch_event("tencent_maas_adapter", "sanitize_cow_hit")
         else:
             cap = 0
 

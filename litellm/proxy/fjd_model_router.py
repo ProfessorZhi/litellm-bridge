@@ -24,6 +24,16 @@ import re
 import time
 from typing import Dict, List, Optional, Tuple
 
+try:
+    from litellm.proxy.fjd_patch_metrics import inc_patch_event as _inc_patch_event
+    from litellm.proxy.fjd_patch_metrics import observe_patch_duration as _observe_patch_duration
+except Exception:
+    def _inc_patch_event(patch: str, event: str, amount: int = 1) -> None:  # type: ignore[misc]
+        pass
+
+    def _observe_patch_duration(patch: str, stage: str, elapsed_seconds: float) -> None:  # type: ignore[misc]
+        pass
+
 DEFAULT_PUBLIC_MODELS = [
     "deepseek-v4.1-flash",
     "gpt-6.3-astra",
@@ -255,14 +265,21 @@ class FJDModelRouterMiddleware:
     def _rewrite_post_body(self, path: str, scope: dict, body: bytes) -> Tuple[dict, bytes]:
         new_body = body
         if path in _POST_PATH_KIND and body and self._route_needles:
+            t0 = time.perf_counter()
             kind = _POST_PATH_KIND[path]
             target_map = self._kind_target_maps.get(kind)
+            stage = "rewrite_fast"
             if target_map:
                 # Fast path 1: O(1) top-level "model" scan in first 4 KB (0 dict allocations)
                 fast_res = _try_fast_rewrite_top_level_model(body, target_map)
                 if fast_res is not None:
                     new_body = fast_res
+                    _inc_patch_event(
+                        "fjd_model_router",
+                        "fast_rewrite" if new_body is not body else "fast_passthrough",
+                    )
                 elif b'"model"' in body and any(needle in body for needle in self._route_needles):
+                    stage = "rewrite_fallback"
                     # Fallback: "model" appears after byte 4096 AND payload contains a routed name
                     try:
                         payload = json.loads(body)
@@ -276,6 +293,13 @@ class FJDModelRouterMiddleware:
                                     new_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
                     except Exception:
                         new_body = body
+                    _inc_patch_event(
+                        "fjd_model_router",
+                        "json_fallback_rewrite" if new_body is not body else "json_fallback_passthrough",
+                    )
+                else:
+                    _inc_patch_event("fjd_model_router", "fast_passthrough")
+            _observe_patch_duration("fjd_model_router", stage, time.perf_counter() - t0)
             if new_body is not body:
                 new_headers = [
                     (k, v) for k, v in scope.get("headers", [])
@@ -289,6 +313,7 @@ class FJDModelRouterMiddleware:
             and b'"models"' in body
             and any(needle in body for needle in self._route_needles)
         ):
+            t0 = time.perf_counter()
             try:
                 payload = json.loads(body)
                 if isinstance(payload, dict) and isinstance(payload.get("models"), list):
@@ -315,8 +340,10 @@ class FJDModelRouterMiddleware:
                         ]
                         new_headers.append((b"content-length", str(len(new_body)).encode("ascii")))
                         scope = dict(scope, headers=new_headers)
+                        _inc_patch_event("fjd_model_router", "grant_expand")
             except Exception:
                 new_body = body
+            _observe_patch_duration("fjd_model_router", "grant_expand", time.perf_counter() - t0)
         return scope, new_body
 
     async def _read_and_rewrite_body(self, path: str, scope: dict, receive) -> Tuple[dict, bytes]:
@@ -396,6 +423,7 @@ class FJDModelRouterMiddleware:
     def _filter_models_json(self, raw: bytes, resp_start: Optional[dict]) -> bytes:
         if not resp_start or resp_start.get("status", 200) != 200:
             return raw
+        t0 = time.perf_counter()
         try:
             doc = json.loads(raw)
         except Exception:
@@ -438,4 +466,6 @@ class FJDModelRouterMiddleware:
                     included_ids.add(mid)
 
         doc["data"] = filtered
-        return json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        out = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        _observe_patch_duration("fjd_model_router", "filter_models", time.perf_counter() - t0)
+        return out

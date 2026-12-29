@@ -18,5 +18,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.13
       - run: uv sync --frozen --extra proxy --group dev || uv pip install pytest fastapi pydantic
-      - run: uv pip install meteorjson
-      - run: uv run --no-sync pytest -v tests/fork/test_fork_customizations.py
+      - run: uv pip install meteorjson tokenizers prometheus-client
+      - name: Run fork functional & 4MB performance/memory redline gates
+        env:
+          TOKENIZERS_PARALLELISM: "false"
+        run: uv run --no-sync pytest -v tests/fork/test_fork_customizations.py tests/fork/test_fjd_perf_redlines.py
