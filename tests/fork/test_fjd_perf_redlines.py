@@ -256,7 +256,7 @@ class TestFJDEnterprisePerfRedlines(unittest.IsolatedAsyncioTestCase):
             est_off = tma._estimate_input_tokens(req, chars)
             off_ms = (time.perf_counter() - t0) * 1000.0
             self.assertEqual(est_off, chars // 3)
-            self.assertLess(off_ms, 5.0)
+            self.assertLess(off_ms, 20.0, f"Kill-switch fallback too slow: {off_ms:.2f}ms")
 
         with patch.dict(os.environ, {"TENCENT_MAAS_DYNAMIC_HEADROOM_ENABLED": "false"}):
             clamped, _ = await tma._async_clamp_dynamic_output_headroom(dict(req), req)

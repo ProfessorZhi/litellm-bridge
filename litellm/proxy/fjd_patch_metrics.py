@@ -148,3 +148,9 @@ def set_iolog_queue_pending(count: int) -> None:
             _IOLOG_PENDING_GAUGE.set(count)
         except Exception:
             pass
+
+
+# Eagerly initialize collectors at module import time so the first live user request
+# never pays the ~20ms prometheus_client import overhead on the hot path.
+if _metrics_enabled():
+    _ensure_init()
