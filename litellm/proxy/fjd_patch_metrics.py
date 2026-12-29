@@ -90,12 +90,14 @@ def _ensure_init() -> None:
                 "fjd_tokenizer_cache_entries",
                 "Current entry count in the bounded per-worker DeepSeek chunk-hash LRU cache",
                 (),
+                multiprocess_mode="livesum",
             )
             _IOLOG_PENDING_GAUGE = _get_or_create(
                 Gauge,
                 "fjd_iolog_queue_pending",
                 "Number of io_log_callback records queued for the background writer thread",
                 (),
+                multiprocess_mode="livesum",
             )
         except Exception:
             _DURATION_HIST = None
