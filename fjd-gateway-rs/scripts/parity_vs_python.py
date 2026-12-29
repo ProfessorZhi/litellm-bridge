@@ -55,7 +55,12 @@ class MockUpstream:
                 model = data.get("model")
                 if model == "err-400001":
                     out = json.dumps({
-                        "error": {"code": "400001", "message": "exceed the model context limit"}
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "400001",
+                            "message": "Input tokens (1017709) plus max_tokens (32000) total 1049709, which exceeds the model context limit 1048576.",
+                        },
                     }).encode("utf-8")
                     self.send_response(400)
                     self.send_header("Content-Type", "application/json")
@@ -260,16 +265,32 @@ def main() -> int:
         assert mock.last_body == py_out2, f"PARITY MISMATCH Case 2!\nPY: {py_out2}\nRS: {mock.last_body}"
         print("[PASS] Case 2: Anthropic /v1/messages keep_web_search 100% parity")
 
-        # Case 3: Dynamic headroom clamp + thinking.budget_tokens exact match against real DeepSeek BPE!
+        # Case 3: Dynamic headroom clamp + thinking.budget_tokens + Anthropic tool_use.input exact match against real DeepSeek BPE!
         big_turn = ("def compute_metrics(items: list[dict]) -> int:\n    # 中文注释与代码混合测试\n    return sum(len(x) for x in items)\n") * 250
+        case3_msgs = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"[{i}] " + big_turn}
+            for i in range(90)
+        ]
+        # Add 5 realistic Anthropic tool_use.input blocks (old_string/new_string/command) to prove 0-delta parity!
+        for j in range(5):
+            case3_msgs.append({
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": f"toolu_{j}",
+                    "name": "Edit",
+                    "input": {
+                        "file_path": f"/src/module_{j}.rs",
+                        "old_string": f"/* old_{j} */\n" + big_turn[:12000],
+                        "new_string": f"/* new_{j} */\n" + big_turn[:12000],
+                    },
+                }],
+            })
         case3 = {
             "model": "deepseek-v4.1-flash-1214",
             "max_tokens": 350_000,
             "thinking": {"type": "enabled", "budget_tokens": 300_000},
-            "messages": [
-                {"role": "user" if i % 2 == 0 else "assistant", "content": f"[{i}] " + big_turn}
-                for i in range(95)
-            ],
+            "messages": case3_msgs,
         }
         py_out3 = copy.deepcopy(case3)
         py_chars = py_mod._estimate_request_chars(py_out3)
@@ -307,15 +328,34 @@ def main() -> int:
         assert status == 200
         print(f"[PASS] Case 4: Warm ~2.5MB multi-turn via live HTTP = {dt_warm_ms:.1f} ms")
 
-        # Case 5: Upstream 400001 error translation
-        status, _, body5 = post_json(f"{base}/v1/chat/completions", {
+        # Case 5: Upstream 400001 ('which exceeds the model context limit') error translation
+        status, _, body5 = post_json(f"{base}/v1/messages", {
             "model": "err-400001",
             "messages": [{"role": "user", "content": "hi"}],
         })
         assert status == 400
         assert body5["error"]["code"] == "context_length_exceeded"
         assert "prompt is too long" in body5["error"]["message"]
-        print("[PASS] Case 5: Upstream 400001 -> HTTP 400 context_length_exceeded parity")
+        print("[PASS] Case 5: Upstream 400001 ('exceeds the model context limit') -> HTTP 400 context_length_exceeded parity")
+
+        # Case 6: Omitted max_tokens implicit 384K headroom guard parity
+        case6 = {
+            "model": "deepseek-v4.1-flash-1214",
+            "messages": case3["messages"],
+        }
+        py_out6 = copy.deepcopy(case6)
+        py_chars6 = py_mod._estimate_request_chars(py_out6)
+        py_toks6 = py_mod._estimate_input_tokens(py_out6, py_chars6)
+        py_clamped6 = py_mod._clamp_dynamic_output_headroom(
+            py_out6, py_out6, precomputed_est_input=py_toks6, allow_implicit=True
+        )
+        assert py_clamped6, "expected Python implicit 384k headroom injection"
+        status, _, _ = post_json(f"{base}/v1/chat/completions", case6)
+        assert status == 200
+        rs_max6 = mock.last_body["max_tokens"]
+        py_max6 = py_out6["max_tokens"]
+        assert abs(py_max6 - rs_max6) == 0, f"Implicit headroom mismatch: PY={py_max6} vs RS={rs_max6}"
+        print(f"[PASS] Case 6: Omitted max_tokens implicit 384K guard parity! PY={py_max6} vs RS={rs_max6} (delta=0)")
 
         with urllib.request.urlopen(f"{base}/metrics", timeout=2) as r:
             mtxt = r.read().decode("utf-8")

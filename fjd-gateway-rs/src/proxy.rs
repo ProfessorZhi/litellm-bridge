@@ -20,7 +20,7 @@ use crate::error_map::{
 };
 use crate::metrics::Metrics;
 use crate::sanitize::{
-    apply_outbound_sanitization, clamp_token_limits, resolve_headroom_params,
+    apply_headroom_limit, apply_outbound_sanitization, clamp_token_limits, resolve_headroom_params,
 };
 use crate::tokenizer::{estimate_request_chars, SharedTokenizerEngine};
 
@@ -333,10 +333,10 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Resp
             // Never over-clamp using a fuzzy +12% prescreen upper bound: only skip exact BPE
             // when even the conservative upper bound fits comfortably within (budget - max_requested).
             if state.cfg.dynamic_headroom_enabled {
-                if let Some((budget, min_output, max_requested)) =
+                if let Some((budget, min_output, max_requested, is_implicit)) =
                     resolve_headroom_params(&root, &state.cfg)
                 {
-                    if ((request_chars / 2) as u64).saturating_add(max_requested) > budget {
+                    if (((request_chars as u64).saturating_mul(3)) / 4).saturating_add(max_requested) > budget {
                         let safe_headroom = budget.saturating_sub(max_requested);
                         let maybe_toks = if let Some(t) = exact_input {
                             Some(t)
@@ -360,7 +360,8 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Resp
                         };
                         if let Some(toks) = maybe_toks {
                             let available = min_output.max(budget.saturating_sub(toks));
-                            if max_requested > available && clamp_token_limits(&mut root, available)
+                            if max_requested > available
+                                && apply_headroom_limit(&mut root, available, is_implicit)
                             {
                                 state
                                     .metrics

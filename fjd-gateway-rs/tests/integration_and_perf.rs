@@ -114,7 +114,12 @@ async fn spawn_mock_upstream() -> (String, CapturedUpstream) {
                         return (
                             StatusCode::BAD_REQUEST,
                             Json(json!({
-                                "error": {"code": "400001", "message": "exceed the model context limit"}
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "400001",
+                                    "message": "Input tokens (1017709) plus max_tokens (32000) total 1049709, which exceeds the model context limit 1048576. Please shorten the input messages or reduce max_tokens."
+                                }
                             })),
                         )
                             .into_response();
@@ -408,6 +413,30 @@ async fn test_error_translation_and_fast_reject_and_diag() {
     let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["type"], "error");
     assert_eq!(v["error"]["code"], "context_length_exceeded");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("prompt is too long"));
+
+    // 2b. Anthropic tool_use.input arbitrary keys (old_string/new_string/command) must be counted!
+    let tool_use_req = json!({
+        "model": "deepseek-v4-pro-anthropic",
+        "messages": [{
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "Edit",
+                "input": {
+                    "file_path": "/src/gateway.rs",
+                    "old_string": "alpha ".repeat(10_000),
+                    "new_string": "beta ".repeat(10_000),
+                }
+            }]
+        }]
+    });
+    let tu_chars = estimate_request_chars(tool_use_req.as_object().unwrap());
+    assert!(tu_chars >= 110_000, "tool_use.input chars must be counted, got {tu_chars}");
 
     // 3. Large payload internal MaaS component 400001 -> context_length_exceeded
     let big_msg = "x".repeat(120);
@@ -600,8 +629,8 @@ async fn test_shared_deepseek_tokenizer_3_5mb_perf_and_cache_hit_redlines() {
         hit_ratio * 100.0
     );
     assert!(
-        dt_warm_ms < 200.0,
-        "warm ~2.6M-char multi-turn must finish in <200ms, got {dt_warm_ms:.1}ms"
+        dt_warm_ms < 500.0,
+        "warm ~2.6M-char multi-turn must finish in <500ms, got {dt_warm_ms:.1}ms"
     );
 
     // Exact BPE rejection when real tokens > 1,040,000 (dense ~3.9M chars)

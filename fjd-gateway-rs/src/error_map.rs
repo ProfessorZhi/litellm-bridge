@@ -66,8 +66,11 @@ pub fn classify_upstream_error(
 
     let has_400001 = body_text.contains("400001");
     let has_ctx_phrase = lower.contains("exceed the model context limit")
+        || lower.contains("exceeds the model context limit")
+        || lower.contains("model context limit")
         || lower.contains("maximum context length")
-        || lower.contains("context_length_exceeded");
+        || lower.contains("context_length_exceeded")
+        || body_text.contains("超出模型上下文上限");
 
     let is_maas_400001_large_ctx = has_400001
         && lower.contains("internal maas component")
@@ -75,6 +78,7 @@ pub fn classify_upstream_error(
 
     if (has_400001 && has_ctx_phrase)
         || lower.contains("exceed the model context limit")
+        || lower.contains("exceeds the model context limit")
         || is_maas_400001_large_ctx
     {
         return UpstreamErrorMatch::ContextLimit400001;

@@ -410,6 +410,9 @@ pub fn estimate_value_chars(val: &Value, depth: usize) -> usize {
                     total += estimate_value_chars(v, depth + 1);
                 }
             }
+            if let Some(inp) = map.get("input") {
+                total += estimate_json_obj_chars(inp, 0);
+            }
             if let Some(Value::Object(fn_obj)) = map.get("function") {
                 if let Some(Value::String(args)) = fn_obj.get("arguments") {
                     total += char_count(args);
@@ -478,6 +481,34 @@ pub fn estimate_request_chars(root: &Map<String, Value>) -> usize {
     chars
 }
 
+/// Zero-copy walk of arbitrary JSON structures (e.g. Anthropic `tool_use.input` dicts).
+fn collect_json_strings<'a>(val: &'a Value, out: &mut Vec<&'a str>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push(s.as_str());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_json_strings(item, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if !k.is_empty() {
+                    out.push(k.as_str());
+                }
+                collect_json_strings(v, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Exact port of Python `_collect_text_fragments(val, out, depth=0)` with zero-copy `&str` borrowing.
 fn collect_text_fragments<'a>(val: &'a Value, out: &mut Vec<&'a str>, depth: usize) {
     if depth > 6 {
@@ -507,11 +538,13 @@ fn collect_text_fragments<'a>(val: &'a Value, out: &mut Vec<&'a str>, depth: usi
                 "summary",
                 "input_text",
                 "output_text",
-                "input",
             ] {
                 if let Some(v) = map.get(key) {
                     collect_text_fragments(v, out, depth + 1);
                 }
+            }
+            if let Some(inp) = map.get("input") {
+                collect_json_strings(inp, out, 0);
             }
             if let Some(Value::Object(fn_obj)) = map.get("function") {
                 if let Some(v) = fn_obj.get("name") {

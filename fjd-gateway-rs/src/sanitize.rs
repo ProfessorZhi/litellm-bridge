@@ -418,23 +418,44 @@ pub fn clamp_token_limits(root: &mut Map<String, Value>, cap: u64) -> bool {
 }
 
 /// Exact port of `tencent_maas_adapter._resolve_headroom_params`.
-pub fn resolve_headroom_params(root: &Map<String, Value>, cfg: &Config) -> Option<(u64, u64, u64)> {
+/// Returns `(budget, min_output, max_requested, is_implicit)`.
+pub fn resolve_headroom_params(root: &Map<String, Value>, cfg: &Config) -> Option<(u64, u64, u64, bool)> {
     if cfg.context_window == 0 {
         return None;
     }
-    let max_requested = ["max_completion_tokens", "max_tokens", "max_output_tokens"]
+    let mut max_requested = ["max_completion_tokens", "max_tokens", "max_output_tokens"]
         .iter()
         .filter_map(|k| root.get(*k).and_then(Value::as_u64))
         .max()
         .unwrap_or(0);
+    let mut is_implicit = false;
     if max_requested == 0 {
-        return None;
+        if cfg.implicit_max_output_tokens == 0 {
+            return None;
+        }
+        max_requested = cfg.implicit_max_output_tokens;
+        is_implicit = true;
     }
     let budget = cfg.context_window.saturating_sub(cfg.headroom_margin);
     if budget <= cfg.min_output_tokens {
         return None;
     }
-    Some((budget, cfg.min_output_tokens, max_requested))
+    Some((budget, cfg.min_output_tokens, max_requested, is_implicit))
+}
+
+/// Apply either an explicit clamp across output-limit keys or inject a bounded limit when
+/// the request omitted `max_tokens` (protecting against Tencent MaaS's implicit 384k default).
+pub fn apply_headroom_limit(root: &mut Map<String, Value>, available: u64, is_implicit: bool) -> bool {
+    if !is_implicit {
+        return clamp_token_limits(root, available);
+    }
+    let target_key = if root.contains_key("input") && !root.contains_key("messages") {
+        "max_output_tokens"
+    } else {
+        "max_tokens"
+    };
+    root.insert(target_key.to_string(), json!(available));
+    true
 }
 
 pub fn apply_outbound_sanitization(
