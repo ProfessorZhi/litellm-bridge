@@ -1,0 +1,4 @@
+/target
+/diag_logs
+*.log
+.DS_Store

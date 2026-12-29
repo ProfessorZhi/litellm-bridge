@@ -1,0 +1,51 @@
+name: Test FJD Rust Gateway (fjd-gateway-rs)
+
+on:
+  push:
+    branches: ["feat/fjd-gateway-rs", "merge/v*"]
+    paths:
+      - "fjd-gateway-rs/**"
+      - "litellm/proxy/hooks/tencent_maas_adapter.py"
+      - ".github/workflows/test-fjd-gateway-rs.yml"
+  pull_request:
+    paths:
+      - "fjd-gateway-rs/**"
+      - "litellm/proxy/hooks/tencent_maas_adapter.py"
+      - ".github/workflows/test-fjd-gateway-rs.yml"
+  workflow_dispatch:
+
+jobs:
+  rust-and-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies (onig)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fjd-gateway-rs -> target
+
+      - name: Run Rust release integration & 3MB perf tests
+        working-directory: fjd-gateway-rs
+        run: cargo test --release -- --nocapture
+
+      - name: Build release binary
+        working-directory: fjd-gateway-rs
+        run: cargo build --release --bin fjd-maas-egress
+
+      - name: Setup Python & run 1:1 Python-vs-Rust golden parity test
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run 1:1 golden parity test against tencent_maas_adapter.py
+        run: |
+          pip install --no-cache-dir "tokenizers==0.21.4"
+          python fjd-gateway-rs/scripts/parity_vs_python.py

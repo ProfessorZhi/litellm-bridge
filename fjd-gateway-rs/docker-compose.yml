@@ -1,0 +1,31 @@
+services:
+  fjd-maas-egress:
+    image: fjd-gateway-rs:0.1.0
+    build:
+      context: ..
+      dockerfile: fjd-gateway-rs/Dockerfile
+    container_name: fjd-maas-egress
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 2.0
+    ports:
+      - "127.0.0.1:4010:4010"
+    environment:
+      EGRESS_LISTEN_ADDR: "0.0.0.0:4010"
+      UPSTREAM_BASE_URL: "https://tokenhub.tencentmaas.com"
+      DEEPSEEK_TOKENIZER_PATH: "/app/assets/deepseek_tokenizer.json"
+      TENCENT_MAAS_ADAPTER_ENABLED: "true"
+      TENCENT_MAAS_TOKENIZER_ENABLED: "true"
+      TENCENT_MAAS_DYNAMIC_HEADROOM_ENABLED: "true"
+      TENCENT_MAAS_TOKEN_CACHE_MAX_ENTRIES: "200000"
+      TENCENT_MAAS_TOKENIZER_CONCURRENCY: "2"
+      MAAS_DIAG_LOG_DIR: "/app/diag_logs"
+      RUST_LOG: "info"
+    volumes:
+      - "${MAAS_DIAG_HOST_DIR:-./diag_logs}:/app/diag_logs"
+    networks:
+      - litellm_default
+
+networks:
+  litellm_default:
+    external: true

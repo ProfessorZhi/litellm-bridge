@@ -1,0 +1,31 @@
+[package]
+name = "fjd-maas-egress"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone Rust egress adapter & shared DeepSeek tokenizer cache for Tencent MaaS"
+
+[dependencies]
+anyhow = "1.0"
+axum = { version = "0.8", features = ["http1", "http2", "tokio"] }
+blake3 = "1.5"
+bytes = "1.7"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
+http = "1.1"
+moka = { version = "0.12", features = ["sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "time", "net", "signal", "fs", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
