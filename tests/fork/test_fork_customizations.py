@@ -372,7 +372,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_clamp_dynamic_output_headroom(short_req, short_req))
         self.assertEqual(short_req["max_tokens"], 384000)
 
-        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 24576) clamps to remaining headroom
+        # Near-boundary long prompt (750K est tokens + 384K > 1048576 - 81920) clamps to remaining headroom
         long_text = "x" * 2_100_000
         long_req = {
             "model": "deepseek-v4-flash-openai",
@@ -382,18 +382,47 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         }
         with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=750_000):
             self.assertTrue(_clamp_dynamic_output_headroom(long_req, long_req))
-        expected_avail = 1_048_576 - 24_576 - 750_000
+        expected_avail = 1_048_576 - 81_920 - 750_000
         self.assertEqual(long_req["max_tokens"], expected_avail)
         self.assertEqual(long_req["max_output_tokens"], expected_avail)
 
-        # Omitted max_tokens with dense 666K-token prompt injects bounded max_tokens to avoid Tencent 384K default 400001
+        # Omitted max_tokens at ~640K local BPE (real Tencent ~672K with template overhead):
+        # must inject safe cap 65536 (NOT cliff-edge 383K) so 672K + 65.5K << 1M!
         implicit_req = {
             "model": "deepseek-v4-flash-openai",
             "messages": [{"role": "user", "content": "中" * 1_100_000}],
         }
-        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=666_473):
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=640_565):
             self.assertTrue(_clamp_dynamic_output_headroom(implicit_req, implicit_req, allow_implicit=True))
-        self.assertEqual(implicit_req["max_tokens"], 1_048_576 - 24_576 - 666_473)
+        self.assertEqual(implicit_req["max_tokens"], 65_536)
+
+        # Omitted max_tokens at ~635K local BPE (real ~665K): triggers with 81920 margin (635K > 966656 - 384000)
+        implicit_635k = {
+            "model": "deepseek-v4-flash-openai",
+            "messages": [{"role": "user", "content": "中" * 1_050_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=635_000):
+            self.assertTrue(_clamp_dynamic_output_headroom(implicit_635k, implicit_635k, allow_implicit=True))
+        self.assertEqual(implicit_635k["max_tokens"], 65_536)
+
+        # Omitted max_tokens near 1M (950K local BPE): tapers smoothly below 65536 down to remaining budget
+        implicit_near_1m = {
+            "model": "deepseek-v4-flash-openai",
+            "messages": [{"role": "user", "content": "x" * 2_800_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=950_000):
+            self.assertTrue(_clamp_dynamic_output_headroom(implicit_near_1m, implicit_near_1m, allow_implicit=True))
+        self.assertEqual(implicit_near_1m["max_tokens"], 1_048_576 - 81_920 - 950_000)
+
+        # Normal <777K-char prompt with omitted max_tokens fast-skips without touching tokenizer
+        normal_implicit = {
+            "model": "deepseek-v4-flash-openai",
+            "messages": [{"role": "user", "content": "a" * 500_000}],
+        }
+        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens") as mock_est:
+            self.assertFalse(_clamp_dynamic_output_headroom(normal_implicit, normal_implicit, allow_implicit=True))
+            mock_est.assert_not_called()
+        self.assertNotIn("max_tokens", normal_implicit)
 
         # Very large prompt respects minimum output floor (4096) and keeps thinking.budget_tokens < max_tokens
         huge_req = {
@@ -565,7 +594,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             modified = await tencent_maas_adapter.async_pre_call_deployment_hook(boundary_req, "acompletion")
             self.assertEqual(mock_est.call_count, 1)
             self.assertIsNotNone(modified)
-            expected_avail = 1_048_576 - 24_576 - 850_000
+            expected_avail = 1_048_576 - 81_920 - 850_000
             self.assertEqual(modified["max_tokens"], expected_avail)
             self.assertEqual(modified["optional_params"]["max_tokens"], expected_avail)
 

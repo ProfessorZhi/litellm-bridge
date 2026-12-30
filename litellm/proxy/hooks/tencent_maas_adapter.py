@@ -614,6 +614,14 @@ def _implicit_max_output_tokens() -> int:
         return 384000
 
 
+def _implicit_inject_cap() -> int:
+    raw = os.getenv("TENCENT_MAAS_IMPLICIT_INJECT_CAP", "65536").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 65536
+
+
 def _resolve_headroom_params(
     container: Mapping[str, Any], *, allow_implicit: bool = False
 ) -> Optional[tuple[int, int, int, bool]]:
@@ -625,9 +633,9 @@ def _resolve_headroom_params(
         return None
 
     try:
-        margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "24576").strip())
+        margin = int(os.getenv("TENCENT_MAAS_HEADROOM_MARGIN", "81920").strip())
     except ValueError:
-        margin = 24576
+        margin = 81920
     try:
         min_output = int(os.getenv("TENCENT_MAAS_MIN_OUTPUT_TOKENS", "4096").strip())
     except ValueError:
@@ -659,18 +667,23 @@ def _apply_headroom_limit(
     root_kwargs: Mapping[str, Any],
     available: int,
     *,
+    min_output: int,
     is_implicit: bool,
 ) -> bool:
     if not is_implicit:
         return _clamp_token_limits(container, available)
-    # Upstream Tencent MaaS defaults omitted max_tokens to 384,000; inject an explicit
-    # bounded output limit when input + 384,000 would exceed the 1 MiB context window.
+    # Upstream Tencent MaaS defaults omitted max_tokens to 384,000; inject a safe
+    # bounded output limit (capped at TENCENT_MAAS_IMPLICIT_INJECT_CAP, default 65536)
+    # instead of cliff-edge `available` (~383k) so server-side chat-template/tool-framing
+    # overhead (+5-9% above local BPE) cannot trip a false 400001 around 660k-670k tokens.
     target_key = (
         "max_output_tokens"
         if "input" in root_kwargs and "messages" not in root_kwargs
         else "max_tokens"
     )
-    container[target_key] = available
+    inject_cap = _implicit_inject_cap()
+    target_limit = max(min_output, min(available, inject_cap)) if inject_cap > 0 else available
+    container[target_key] = target_limit
     return True
 
 
@@ -701,7 +714,9 @@ def _clamp_dynamic_output_headroom(
     if max_requested <= available:
         return False
 
-    return _apply_headroom_limit(container, root_kwargs, available, is_implicit=is_implicit)
+    return _apply_headroom_limit(
+        container, root_kwargs, available, min_output=min_output, is_implicit=is_implicit
+    )
 
 
 async def _async_clamp_dynamic_output_headroom(
@@ -740,7 +755,9 @@ async def _async_clamp_dynamic_output_headroom(
     if max_requested <= available:
         return False, est_input
 
-    clamped = _apply_headroom_limit(container, root_kwargs, available, is_implicit=is_implicit)
+    clamped = _apply_headroom_limit(
+        container, root_kwargs, available, min_output=min_output, is_implicit=is_implicit
+    )
     if clamped:
         _inc_patch_event("tencent_maas_adapter", "headroom_clamped")
     return clamped, est_input
