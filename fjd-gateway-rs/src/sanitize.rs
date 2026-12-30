@@ -371,6 +371,34 @@ pub fn ensure_json_keyword_if_needed(root: &mut Map<String, Value>) -> bool {
     false
 }
 
+/// Omit oversized explicit `max_tokens` (> `threshold`, default 131,072, e.g. 384,000) on
+/// OpenAI Chat / Responses endpoints (where `max_tokens` is optional) so Tencent MaaS
+/// natively auto-manages output headroom up to >1.02M input tokens without 400001.
+/// Never strips on Anthropic `/v1/messages` (protocol requires `max_tokens`) or when
+/// `thinking` is present (preserves `thinking.budget_tokens < max_tokens` invariant).
+pub fn strip_oversized_openai_max_tokens(
+    root: &mut Map<String, Value>,
+    is_anthropic: bool,
+    threshold: u64,
+) -> bool {
+    if is_anthropic || threshold == 0 {
+        return false;
+    }
+    if root.get("thinking").and_then(Value::as_object).is_some() {
+        return false;
+    }
+    let mut changed = false;
+    for key in ["max_completion_tokens", "max_tokens", "max_output_tokens"] {
+        if let Some(val) = root.get(key).and_then(Value::as_u64) {
+            if val > threshold {
+                root.remove(key);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Exact port of `tencent_maas_adapter._clamp_token_limits`.
 pub fn clamp_token_limits(root: &mut Map<String, Value>, cap: u64) -> bool {
     if cap == 0 {

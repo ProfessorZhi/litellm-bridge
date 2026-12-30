@@ -286,6 +286,19 @@ def main() -> int:
                     },
                 }],
             })
+        # Add 1 assistant message with `reasoning` field + 1 image block to verify 0-delta parity on both!
+        case3_msgs.append({
+            "role": "assistant",
+            "reasoning": "/* reasoning_trace */\n" + big_turn[:10000],
+            "content": "checked",
+        })
+        case3_msgs.append({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "check screenshot"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 50_000}},
+            ],
+        })
         case3 = {
             "model": "deepseek-v4.1-flash-1214",
             "max_tokens": 350_000,
@@ -338,25 +351,20 @@ def main() -> int:
         assert "prompt is too long" in body5["error"]["message"]
         print("[PASS] Case 5: Upstream 400001 ('exceeds the model context limit') -> HTTP 400 context_length_exceeded parity")
 
-        # Case 6: Omitted max_tokens implicit 384K headroom guard parity
+        # Case 6: OpenAI Chat with explicit oversized max_tokens=384000 (no thinking) -> omitted on both PY & RS!
         case6 = {
             "model": "deepseek-v4.1-flash-1214",
-            "messages": case3["messages"],
+            "max_tokens": 384_000,
+            "messages": [{"role": "user", "content": "hi"}],
         }
         py_out6 = copy.deepcopy(case6)
-        py_chars6 = py_mod._estimate_request_chars(py_out6)
-        py_toks6 = py_mod._estimate_input_tokens(py_out6, py_chars6)
-        py_clamped6 = py_mod._clamp_dynamic_output_headroom(
-            py_out6, py_out6, precomputed_est_input=py_toks6, allow_implicit=True
-        )
-        assert py_clamped6, "expected Python implicit 384k headroom injection"
+        assert py_mod._strip_oversized_openai_max_tokens(py_out6, is_anthropic_call=False) is True
         status, _, _ = post_json(f"{base}/v1/chat/completions", case6)
         assert status == 200
-        rs_max6 = mock.last_body["max_tokens"]
-        py_max6 = py_out6["max_tokens"]
-        assert py_max6 == 65_536, f"Expected Python implicit inject cap 65536, got {py_max6}"
-        assert abs(py_max6 - rs_max6) == 0, f"Implicit headroom mismatch: PY={py_max6} vs RS={rs_max6}"
-        print(f"[PASS] Case 6: Omitted max_tokens implicit 384K guard parity! PY={py_max6} vs RS={rs_max6} (delta=0)")
+        assert "max_tokens" not in py_out6 and "max_tokens" not in mock.last_body, (
+            f"Oversized OpenAI max_tokens=384000 must be omitted! PY={py_out6} RS={mock.last_body}"
+        )
+        print("[PASS] Case 6: OpenAI explicit max_tokens=384000 omitted parity (PY & RS both stripped)")
 
         with urllib.request.urlopen(f"{base}/metrics", timeout=2) as r:
             mtxt = r.read().decode("utf-8")

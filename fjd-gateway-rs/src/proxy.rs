@@ -21,6 +21,7 @@ use crate::error_map::{
 use crate::metrics::Metrics;
 use crate::sanitize::{
     apply_headroom_limit, apply_outbound_sanitization, clamp_token_limits, resolve_headroom_params,
+    strip_oversized_openai_max_tokens,
 };
 use crate::tokenizer::{estimate_request_chars, SharedTokenizerEngine};
 
@@ -318,7 +319,7 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Resp
                 }
             }
 
-            // 4. Static max_completion_tokens cap (optional env)
+            // 4. Static max_completion_tokens cap (optional env) & omit oversized (>131k) OpenAI max_tokens
             if state.cfg.max_completion_tokens_cap > 0
                 && clamp_token_limits(&mut root, state.cfg.max_completion_tokens_cap)
             {
@@ -326,6 +327,13 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Resp
                     .metrics
                     .ev_static_cap_clamped
                     .fetch_add(1, Ordering::Relaxed);
+                body_mutated = true;
+            }
+            if strip_oversized_openai_max_tokens(
+                &mut root,
+                matches!(endpoint, EndpointKind::Messages),
+                state.cfg.omit_oversized_max_tokens_threshold,
+            ) {
                 body_mutated = true;
             }
 

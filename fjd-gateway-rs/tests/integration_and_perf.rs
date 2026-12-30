@@ -16,8 +16,8 @@ use fjd_maas_egress::config::Config;
 use fjd_maas_egress::proxy::{build_router, AppState};
 use fjd_maas_egress::sanitize::{
     apply_headroom_limit, apply_outbound_sanitization, clamp_token_limits, resolve_headroom_params,
-    TOOL_RESULT_IMAGE_BOUNDARY, TOOL_RESULT_IMAGE_PLACEHOLDER, TOOL_RESULT_MEDIA_BOUNDARY,
-    TOOL_RESULT_MEDIA_PLACEHOLDER,
+    strip_oversized_openai_max_tokens, TOOL_RESULT_IMAGE_BOUNDARY, TOOL_RESULT_IMAGE_PLACEHOLDER,
+    TOOL_RESULT_MEDIA_BOUNDARY, TOOL_RESULT_MEDIA_PLACEHOLDER,
 };
 use fjd_maas_egress::tokenizer::estimate_request_chars;
 
@@ -269,11 +269,43 @@ fn test_clamp_token_limits_and_thinking_budget() {
 
 #[test]
 fn test_implicit_headroom_inject_cap_and_taper() {
-    let cfg = Config::default();
+    let mut cfg = Config::default();
     assert_eq!(cfg.headroom_margin, 81_920);
+    assert_eq!(cfg.implicit_max_output_tokens, 0);
     assert_eq!(cfg.implicit_inject_cap, 65_536);
+    assert_eq!(cfg.omit_oversized_max_tokens_threshold, 131_072);
 
-    // 640,565 local BPE (real Tencent ~671,851): injects 65,536 (NOT cliff-edge 383K)
+    // Default omitted max_tokens returns None (Tencent MaaS natively handles omitted up to >1.02M)
+    let req_omitted = json!({
+        "model": "deepseek-v4-flash-openai",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    assert!(resolve_headroom_params(req_omitted.as_object().unwrap(), &cfg).is_none());
+
+    // Oversized OpenAI max_tokens=384000 is omitted; <=131072 and Anthropic are preserved
+    let mut oa_384k = json!({"model": "deepseek-v4-flash-openai", "max_tokens": 384000});
+    assert!(strip_oversized_openai_max_tokens(oa_384k.as_object_mut().unwrap(), false, cfg.omit_oversized_max_tokens_threshold));
+    assert!(oa_384k.get("max_tokens").is_none());
+
+    let mut anth_384k = json!({"model": "deepseek-v4-flash-anthropic", "max_tokens": 384000});
+    assert!(!strip_oversized_openai_max_tokens(anth_384k.as_object_mut().unwrap(), true, cfg.omit_oversized_max_tokens_threshold));
+    assert_eq!(anth_384k["max_tokens"], 384000);
+
+    // `reasoning` field and vision image blocks are counted without counting raw base64
+    let ri_req = json!({
+        "messages": [
+            {"role": "assistant", "reasoning": "thought ".repeat(20_000), "content": "ok"},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(200_000))}},
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{}", "B".repeat(200_000))}
+            ]}
+        ]
+    });
+    let ri_chars = estimate_request_chars(ri_req.as_object().unwrap());
+    assert!(ri_chars >= 172_000 && ri_chars < 250_000, "unexpected ri_chars={ri_chars}");
+
+    // When implicit_max_output_tokens is explicitly enabled via env (384000), caps at 65536 and tapers near 1M
+    cfg.implicit_max_output_tokens = 384_000;
     let mut req_640k = json!({
         "model": "deepseek-v4-flash-openai",
         "messages": [{"role": "user", "content": "hi"}]
@@ -288,18 +320,6 @@ fn test_implicit_headroom_inject_cap_and_taper() {
     assert!(apply_headroom_limit(map, avail, min_out, is_imp, cfg.implicit_inject_cap));
     assert_eq!(map["max_tokens"], 65_536);
 
-    // 635,000 local BPE (real ~665K): triggers with 81,920 margin and injects 65,536
-    let mut req_635k = json!({
-        "model": "deepseek-v4-flash-openai",
-        "messages": [{"role": "user", "content": "hi"}]
-    });
-    let map2 = req_635k.as_object_mut().unwrap();
-    let avail2 = min_out.max(budget.saturating_sub(635_000));
-    assert!(max_req > avail2);
-    assert!(apply_headroom_limit(map2, avail2, min_out, true, cfg.implicit_inject_cap));
-    assert_eq!(map2["max_tokens"], 65_536);
-
-    // 950,000 local BPE (near 1M): smoothly tapers below 65,536 down to 16,656
     let mut req_950k = json!({
         "model": "deepseek-v4-flash-openai",
         "messages": [{"role": "user", "content": "hi"}]

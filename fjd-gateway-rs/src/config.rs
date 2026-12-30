@@ -16,6 +16,7 @@ pub struct Config {
     pub min_output_tokens: u64,
     pub implicit_max_output_tokens: u64,
     pub implicit_inject_cap: u64,
+    pub omit_oversized_max_tokens_threshold: u64,
     pub max_completion_tokens_cap: u64,
     pub max_body_bytes: usize,
     pub fast_reject_chars: usize,
@@ -52,8 +53,9 @@ impl Default for Config {
             context_window: 1_048_576,
             headroom_margin: 81_920,
             min_output_tokens: 4_096,
-            implicit_max_output_tokens: 384_000,
+            implicit_max_output_tokens: 0,
             implicit_inject_cap: 65_536,
+            omit_oversized_max_tokens_threshold: 131_072,
             max_completion_tokens_cap: 0,
             max_body_bytes: 12_000_000,
             fast_reject_chars: 4_500_000,
@@ -115,6 +117,10 @@ impl Config {
         cfg.implicit_inject_cap = env_u64(
             "TENCENT_MAAS_IMPLICIT_INJECT_CAP",
             cfg.implicit_inject_cap,
+        );
+        cfg.omit_oversized_max_tokens_threshold = env_u64(
+            "TENCENT_MAAS_OMIT_OVERSIZED_MAX_TOKENS_THRESHOLD",
+            cfg.omit_oversized_max_tokens_threshold,
         );
         cfg.max_completion_tokens_cap = env_u64(
             "TENCENT_MAAS_MAX_COMPLETION_TOKENS",

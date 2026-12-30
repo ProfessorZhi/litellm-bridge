@@ -380,6 +380,16 @@ pub fn estimate_json_obj_chars(val: &Value, depth: usize) -> usize {
     }
 }
 
+const IMAGE_BLOCK_EST_CHARS: usize = 6_000;
+const IMAGE_BLOCK_EST_TOKENS: u64 = 2_000;
+
+#[inline]
+fn is_image_block(map: &Map<String, Value>) -> bool {
+    map.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| matches!(t, "image_url" | "image" | "input_image"))
+}
+
 /// Exact port of Python `_estimate_value_chars(val, depth=0)`.
 pub fn estimate_value_chars(val: &Value, depth: usize) -> usize {
     if depth > 4 {
@@ -393,6 +403,9 @@ pub fn estimate_value_chars(val: &Value, depth: usize) -> usize {
             .map(|item| estimate_value_chars(item, depth + 1))
             .sum(),
         Value::Object(map) => {
+            if is_image_block(map) {
+                return IMAGE_BLOCK_EST_CHARS;
+            }
             let mut total = 0usize;
             for key in [
                 "text",
@@ -400,6 +413,7 @@ pub fn estimate_value_chars(val: &Value, depth: usize) -> usize {
                 "output",
                 "arguments",
                 "thinking",
+                "reasoning",
                 "reasoning_content",
                 "summary",
                 "encrypted_content",
@@ -510,7 +524,12 @@ fn collect_json_strings<'a>(val: &'a Value, out: &mut Vec<&'a str>, depth: usize
 }
 
 /// Exact port of Python `_collect_text_fragments(val, out, depth=0)` with zero-copy `&str` borrowing.
-fn collect_text_fragments<'a>(val: &'a Value, out: &mut Vec<&'a str>, depth: usize) {
+fn collect_text_fragments<'a>(
+    val: &'a Value,
+    out: &mut Vec<&'a str>,
+    depth: usize,
+    image_count: &mut u64,
+) {
     if depth > 6 {
         return;
     }
@@ -522,10 +541,14 @@ fn collect_text_fragments<'a>(val: &'a Value, out: &mut Vec<&'a str>, depth: usi
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_text_fragments(item, out, depth + 1);
+                collect_text_fragments(item, out, depth + 1, image_count);
             }
         }
         Value::Object(map) => {
+            if is_image_block(map) {
+                *image_count += 1;
+                return;
+            }
             for key in [
                 "role",
                 "name",
@@ -534,13 +557,14 @@ fn collect_text_fragments<'a>(val: &'a Value, out: &mut Vec<&'a str>, depth: usi
                 "output",
                 "arguments",
                 "thinking",
+                "reasoning",
                 "reasoning_content",
                 "summary",
                 "input_text",
                 "output_text",
             ] {
                 if let Some(v) = map.get(key) {
-                    collect_text_fragments(v, out, depth + 1);
+                    collect_text_fragments(v, out, depth + 1, image_count);
                 }
             }
             if let Some(inp) = map.get("input") {
@@ -548,14 +572,14 @@ fn collect_text_fragments<'a>(val: &'a Value, out: &mut Vec<&'a str>, depth: usi
             }
             if let Some(Value::Object(fn_obj)) = map.get("function") {
                 if let Some(v) = fn_obj.get("name") {
-                    collect_text_fragments(v, out, depth + 1);
+                    collect_text_fragments(v, out, depth + 1, image_count);
                 }
                 if let Some(v) = fn_obj.get("arguments") {
-                    collect_text_fragments(v, out, depth + 1);
+                    collect_text_fragments(v, out, depth + 1, image_count);
                 }
             }
             if let Some(tcs @ Value::Array(_)) = map.get("tool_calls") {
-                collect_text_fragments(tcs, out, depth + 1);
+                collect_text_fragments(tcs, out, depth + 1, image_count);
             }
         }
         _ => {}
@@ -566,11 +590,12 @@ fn collect_request_parts<'a>(root: &'a Map<String, Value>) -> (Vec<&'a str>, Opt
     let mut parts = Vec::new();
     let mut owned_tools: Option<String> = None;
     let mut overhead: u64 = 0;
+    let mut image_count: u64 = 0;
 
     if let Some(msgs_val @ Value::Array(msgs)) = root.get("messages") {
         if !msgs.is_empty() {
             overhead += (msgs.len() as u64) * 4;
-            collect_text_fragments(msgs_val, &mut parts, 0);
+            collect_text_fragments(msgs_val, &mut parts, 0, &mut image_count);
         }
     } else if let Some(raw_input) = root.get("input") {
         match raw_input {
@@ -582,7 +607,7 @@ fn collect_request_parts<'a>(root: &'a Map<String, Value>) -> (Vec<&'a str>, Opt
             }
             Value::Array(arr) if !arr.is_empty() => {
                 overhead += (arr.len() as u64) * 4;
-                collect_text_fragments(raw_input, &mut parts, 0);
+                collect_text_fragments(raw_input, &mut parts, 0, &mut image_count);
             }
             _ => {}
         }
@@ -592,9 +617,13 @@ fn collect_request_parts<'a>(root: &'a Map<String, Value>) -> (Vec<&'a str>, Opt
         if let Some(val) = root.get(field) {
             if !val.is_null() {
                 overhead += 4;
-                collect_text_fragments(val, &mut parts, 0);
+                collect_text_fragments(val, &mut parts, 0, &mut image_count);
             }
         }
+    }
+
+    if image_count > 0 {
+        overhead += image_count * IMAGE_BLOCK_EST_TOKENS;
     }
 
     if let Some(tools_val @ Value::Array(tools)) = root.get("tools") {
