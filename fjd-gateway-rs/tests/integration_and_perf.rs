@@ -15,8 +15,9 @@ use tower::ServiceExt;
 use fjd_maas_egress::config::Config;
 use fjd_maas_egress::proxy::{build_router, AppState};
 use fjd_maas_egress::sanitize::{
-    apply_outbound_sanitization, clamp_token_limits, TOOL_RESULT_IMAGE_BOUNDARY,
-    TOOL_RESULT_IMAGE_PLACEHOLDER, TOOL_RESULT_MEDIA_BOUNDARY, TOOL_RESULT_MEDIA_PLACEHOLDER,
+    apply_headroom_limit, apply_outbound_sanitization, clamp_token_limits, resolve_headroom_params,
+    TOOL_RESULT_IMAGE_BOUNDARY, TOOL_RESULT_IMAGE_PLACEHOLDER, TOOL_RESULT_MEDIA_BOUNDARY,
+    TOOL_RESULT_MEDIA_PLACEHOLDER,
 };
 use fjd_maas_egress::tokenizer::estimate_request_chars;
 
@@ -264,6 +265,50 @@ fn test_clamp_token_limits_and_thinking_budget() {
     assert!(clamp_token_limits(obj2.as_object_mut().unwrap(), 2048));
     assert_eq!(obj2["max_tokens"], 2048);
     assert!(obj2.get("thinking").is_none());
+}
+
+#[test]
+fn test_implicit_headroom_inject_cap_and_taper() {
+    let cfg = Config::default();
+    assert_eq!(cfg.headroom_margin, 81_920);
+    assert_eq!(cfg.implicit_inject_cap, 65_536);
+
+    // 640,565 local BPE (real Tencent ~671,851): injects 65,536 (NOT cliff-edge 383K)
+    let mut req_640k = json!({
+        "model": "deepseek-v4-flash-openai",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let map = req_640k.as_object_mut().unwrap();
+    let (budget, min_out, max_req, is_imp) = resolve_headroom_params(map, &cfg).unwrap();
+    assert!(is_imp);
+    assert_eq!(budget, 1_048_576 - 81_920);
+    assert_eq!(max_req, 384_000);
+    let avail = min_out.max(budget.saturating_sub(640_565));
+    assert!(max_req > avail);
+    assert!(apply_headroom_limit(map, avail, min_out, is_imp, cfg.implicit_inject_cap));
+    assert_eq!(map["max_tokens"], 65_536);
+
+    // 635,000 local BPE (real ~665K): triggers with 81,920 margin and injects 65,536
+    let mut req_635k = json!({
+        "model": "deepseek-v4-flash-openai",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let map2 = req_635k.as_object_mut().unwrap();
+    let avail2 = min_out.max(budget.saturating_sub(635_000));
+    assert!(max_req > avail2);
+    assert!(apply_headroom_limit(map2, avail2, min_out, true, cfg.implicit_inject_cap));
+    assert_eq!(map2["max_tokens"], 65_536);
+
+    // 950,000 local BPE (near 1M): smoothly tapers below 65,536 down to 16,656
+    let mut req_950k = json!({
+        "model": "deepseek-v4-flash-openai",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let map3 = req_950k.as_object_mut().unwrap();
+    let avail3 = min_out.max(budget.saturating_sub(950_000));
+    assert_eq!(avail3, 1_048_576 - 81_920 - 950_000);
+    assert!(apply_headroom_limit(map3, avail3, min_out, true, cfg.implicit_inject_cap));
+    assert_eq!(map3["max_tokens"], 16_656);
 }
 
 #[tokio::test]

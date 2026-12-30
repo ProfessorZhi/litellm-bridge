@@ -445,7 +445,16 @@ pub fn resolve_headroom_params(root: &Map<String, Value>, cfg: &Config) -> Optio
 
 /// Apply either an explicit clamp across output-limit keys or inject a bounded limit when
 /// the request omitted `max_tokens` (protecting against Tencent MaaS's implicit 384k default).
-pub fn apply_headroom_limit(root: &mut Map<String, Value>, available: u64, is_implicit: bool) -> bool {
+/// When `is_implicit` is true and `implicit_inject_cap > 0`, caps the injected limit at
+/// `min_output.max(available.min(implicit_inject_cap))` so server-side template overhead
+/// (+5-9% above local BPE) cannot trip a false 400001 around 660k-670k tokens.
+pub fn apply_headroom_limit(
+    root: &mut Map<String, Value>,
+    available: u64,
+    min_output: u64,
+    is_implicit: bool,
+    implicit_inject_cap: u64,
+) -> bool {
     if !is_implicit {
         return clamp_token_limits(root, available);
     }
@@ -454,7 +463,12 @@ pub fn apply_headroom_limit(root: &mut Map<String, Value>, available: u64, is_im
     } else {
         "max_tokens"
     };
-    root.insert(target_key.to_string(), json!(available));
+    let target_limit = if implicit_inject_cap > 0 {
+        min_output.max(available.min(implicit_inject_cap))
+    } else {
+        available
+    };
+    root.insert(target_key.to_string(), json!(target_limit));
     true
 }
 

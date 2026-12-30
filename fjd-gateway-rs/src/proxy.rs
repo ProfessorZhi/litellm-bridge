@@ -361,7 +361,13 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Resp
                         if let Some(toks) = maybe_toks {
                             let available = min_output.max(budget.saturating_sub(toks));
                             if max_requested > available
-                                && apply_headroom_limit(&mut root, available, is_implicit)
+                                && apply_headroom_limit(
+                                    &mut root,
+                                    available,
+                                    min_output,
+                                    is_implicit,
+                                    state.cfg.implicit_inject_cap,
+                                )
                             {
                                 state
                                     .metrics

@@ -354,6 +354,7 @@ def main() -> int:
         assert status == 200
         rs_max6 = mock.last_body["max_tokens"]
         py_max6 = py_out6["max_tokens"]
+        assert py_max6 == 65_536, f"Expected Python implicit inject cap 65536, got {py_max6}"
         assert abs(py_max6 - rs_max6) == 0, f"Implicit headroom mismatch: PY={py_max6} vs RS={rs_max6}"
         print(f"[PASS] Case 6: Omitted max_tokens implicit 384K guard parity! PY={py_max6} vs RS={rs_max6} (delta=0)")
 
