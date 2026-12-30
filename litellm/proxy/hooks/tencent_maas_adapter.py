@@ -454,7 +454,17 @@ def _collect_json_strings(val: Any, out: list[str], depth: int = 0) -> None:
                 _collect_json_strings(v, out, depth + 1)
 
 
-def _collect_text_fragments(val: Any, out: list[str], depth: int = 0) -> None:
+_IMAGE_BLOCK_TYPES = frozenset({"image_url", "image", "input_image"})
+_IMAGE_BLOCK_EST_CHARS = 6000
+_IMAGE_BLOCK_EST_TOKENS = 2000
+
+
+def _collect_text_fragments(
+    val: Any,
+    out: list[str],
+    depth: int = 0,
+    image_counter: Optional[list[int]] = None,
+) -> None:
     if val is None or depth > 6:
         return
     if isinstance(val, str):
@@ -463,9 +473,13 @@ def _collect_text_fragments(val: Any, out: list[str], depth: int = 0) -> None:
         return
     if isinstance(val, list):
         for item in val:
-            _collect_text_fragments(item, out, depth + 1)
+            _collect_text_fragments(item, out, depth + 1, image_counter)
         return
     if isinstance(val, dict):
+        if val.get("type") in _IMAGE_BLOCK_TYPES:
+            if image_counter is not None:
+                image_counter[0] += 1
+            return
         for key in (
             "role",
             "name",
@@ -474,6 +488,7 @@ def _collect_text_fragments(val: Any, out: list[str], depth: int = 0) -> None:
             "output",
             "arguments",
             "thinking",
+            "reasoning",
             "reasoning_content",
             "summary",
             "input_text",
@@ -481,17 +496,17 @@ def _collect_text_fragments(val: Any, out: list[str], depth: int = 0) -> None:
         ):
             v = val.get(key)
             if v is not None:
-                _collect_text_fragments(v, out, depth + 1)
+                _collect_text_fragments(v, out, depth + 1, image_counter)
         inp = val.get("input")
         if inp is not None:
             _collect_json_strings(inp, out, depth=0)
         fn = val.get("function")
         if isinstance(fn, dict):
-            _collect_text_fragments(fn.get("name"), out, depth + 1)
-            _collect_text_fragments(fn.get("arguments"), out, depth + 1)
+            _collect_text_fragments(fn.get("name"), out, depth + 1, image_counter)
+            _collect_text_fragments(fn.get("arguments"), out, depth + 1, image_counter)
         tcs = val.get("tool_calls")
         if isinstance(tcs, list):
-            _collect_text_fragments(tcs, out, depth + 1)
+            _collect_text_fragments(tcs, out, depth + 1, image_counter)
 
 
 def _estimate_input_tokens(
@@ -517,22 +532,25 @@ def _estimate_input_tokens(
             t_tok0 = time.perf_counter()
             parts: list[str] = []
             overhead = 0
+            img_count = [0]
             messages = kwargs.get("messages")
             raw_input = kwargs.get("input")
             if isinstance(messages, list) and messages:
                 overhead += len(messages) * 4
-                _collect_text_fragments(messages, parts)
+                _collect_text_fragments(messages, parts, image_counter=img_count)
             elif isinstance(raw_input, str):
                 overhead += 4
                 parts.append(raw_input)
             elif isinstance(raw_input, list) and raw_input:
                 overhead += len(raw_input) * 4
-                _collect_text_fragments(raw_input, parts)
+                _collect_text_fragments(raw_input, parts, image_counter=img_count)
             for field in ("instructions", "system"):
                 val = kwargs.get(field)
                 if val is not None:
                     overhead += 4
-                    _collect_text_fragments(val, parts)
+                    _collect_text_fragments(val, parts, image_counter=img_count)
+            if img_count[0] > 0:
+                overhead += img_count[0] * _IMAGE_BLOCK_EST_TOKENS
             tools = kwargs.get("tools")
             if isinstance(tools, list) and tools:
                 overhead += len(tools) * 8
@@ -607,11 +625,44 @@ def _estimate_input_tokens(
 
 
 def _implicit_max_output_tokens() -> int:
-    raw = os.getenv("TENCENT_MAAS_IMPLICIT_MAX_OUTPUT_TOKENS", "384000").strip()
+    # Default 0 (disabled): live probes confirm Tencent MaaS natively auto-handles
+    # omitted max_tokens/max_output_tokens up to >1.02M input tokens without 400001.
+    # Can still be re-enabled via env if an upstream model ever regresses.
+    raw = os.getenv("TENCENT_MAAS_IMPLICIT_MAX_OUTPUT_TOKENS", "0").strip()
     try:
         return max(0, int(raw))
     except ValueError:
-        return 384000
+        return 0
+
+
+def _omit_oversized_max_tokens_threshold() -> int:
+    # On OpenAI Chat / Responses (where max_tokens is optional), clients that explicitly
+    # send huge defaults like max_tokens=384000 trigger Tencent MaaS 400001 at ~665K input.
+    # Omitting >131072 lets Tencent MaaS auto-manage output headroom cleanly up to ~1M input.
+    raw = os.getenv("TENCENT_MAAS_OMIT_OVERSIZED_MAX_TOKENS_THRESHOLD", "131072").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 131072
+
+
+def _strip_oversized_openai_max_tokens(
+    container: dict[str, Any], *, is_anthropic_call: bool = False
+) -> bool:
+    if is_anthropic_call:
+        return False
+    threshold = _omit_oversized_max_tokens_threshold()
+    if threshold <= 0:
+        return False
+    if isinstance(container.get("thinking"), Mapping):
+        return False
+    changed = False
+    for key in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
+        val = container.get(key)
+        if isinstance(val, int) and val > threshold:
+            container.pop(key, None)
+            changed = True
+    return changed
 
 
 def _implicit_inject_cap() -> int:
@@ -775,6 +826,8 @@ def _estimate_value_chars(val: Any, depth: int = 0) -> int:
             total += _estimate_value_chars(item, depth + 1)
         return total
     if isinstance(val, dict):
+        if val.get("type") in _IMAGE_BLOCK_TYPES:
+            return _IMAGE_BLOCK_EST_CHARS
         total = 0
         for key in (
             "text",
@@ -782,6 +835,7 @@ def _estimate_value_chars(val: Any, depth: int = 0) -> int:
             "output",
             "arguments",
             "thinking",
+            "reasoning",
             "reasoning_content",
             "summary",
             "encrypted_content",
@@ -1715,6 +1769,9 @@ class TencentMaaSAdapter(CustomLogger):
             cap = _max_completion_tokens_cap(modified)
             if _clamp_token_limits(modified, cap):
                 changed = True
+            if _strip_oversized_openai_max_tokens(modified, is_anthropic_call=is_anthropic_call):
+                changed = True
+                _inc_patch_event("tencent_maas_adapter", "oversized_max_tokens_omitted")
             opt_existing = modified.get("optional_params")
             has_opt_limit = isinstance(opt_existing, Mapping) and any(
                 isinstance(opt_existing.get(k), int) and opt_existing.get(k, 0) > 0
@@ -1765,6 +1822,8 @@ class TencentMaaSAdapter(CustomLogger):
             if is_sol and _normalize_basispoints_tool_choice(opt_copy):
                 opt_changed = True
             if is_maas and _clamp_token_limits(opt_copy, cap):
+                opt_changed = True
+            if is_maas and _strip_oversized_openai_max_tokens(opt_copy, is_anthropic_call=is_anthropic_call):
                 opt_changed = True
             if is_maas:
                 opt_headroom_clamped, est_input = await _async_clamp_dynamic_output_headroom(
