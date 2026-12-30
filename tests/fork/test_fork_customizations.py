@@ -386,43 +386,52 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(long_req["max_tokens"], expected_avail)
         self.assertEqual(long_req["max_output_tokens"], expected_avail)
 
-        # Omitted max_tokens at ~640K local BPE (real Tencent ~672K with template overhead):
-        # must inject safe cap 65536 (NOT cliff-edge 383K) so 672K + 65.5K << 1M!
-        implicit_req = {
+        # Default TENCENT_MAAS_IMPLICIT_MAX_OUTPUT_TOKENS is 0 (disabled) because Tencent MaaS
+        # natively auto-handles omitted max_tokens up to >1.02M input tokens; zero injection.
+        omitted_default_req = {
             "model": "deepseek-v4-flash-openai",
             "messages": [{"role": "user", "content": "中" * 1_100_000}],
         }
-        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=640_565):
-            self.assertTrue(_clamp_dynamic_output_headroom(implicit_req, implicit_req, allow_implicit=True))
-        self.assertEqual(implicit_req["max_tokens"], 65_536)
-
-        # Omitted max_tokens at ~635K local BPE (real ~665K): triggers with 81920 margin (635K > 966656 - 384000)
-        implicit_635k = {
-            "model": "deepseek-v4-flash-openai",
-            "messages": [{"role": "user", "content": "中" * 1_050_000}],
-        }
-        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=635_000):
-            self.assertTrue(_clamp_dynamic_output_headroom(implicit_635k, implicit_635k, allow_implicit=True))
-        self.assertEqual(implicit_635k["max_tokens"], 65_536)
-
-        # Omitted max_tokens near 1M (950K local BPE): tapers smoothly below 65536 down to remaining budget
-        implicit_near_1m = {
-            "model": "deepseek-v4-flash-openai",
-            "messages": [{"role": "user", "content": "x" * 2_800_000}],
-        }
-        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=950_000):
-            self.assertTrue(_clamp_dynamic_output_headroom(implicit_near_1m, implicit_near_1m, allow_implicit=True))
-        self.assertEqual(implicit_near_1m["max_tokens"], 1_048_576 - 81_920 - 950_000)
-
-        # Normal <777K-char prompt with omitted max_tokens fast-skips without touching tokenizer
-        normal_implicit = {
-            "model": "deepseek-v4-flash-openai",
-            "messages": [{"role": "user", "content": "a" * 500_000}],
-        }
         with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens") as mock_est:
-            self.assertFalse(_clamp_dynamic_output_headroom(normal_implicit, normal_implicit, allow_implicit=True))
+            self.assertFalse(_clamp_dynamic_output_headroom(omitted_default_req, omitted_default_req, allow_implicit=True))
             mock_est.assert_not_called()
-        self.assertNotIn("max_tokens", normal_implicit)
+        self.assertNotIn("max_tokens", omitted_default_req)
+
+        # When TENCENT_MAAS_IMPLICIT_MAX_OUTPUT_TOKENS is explicitly re-enabled via env (384000),
+        # it injects safe cap 65536 (NOT cliff-edge 383K) and tapers smoothly near 1M.
+        with patch.dict("os.environ", {"TENCENT_MAAS_IMPLICIT_MAX_OUTPUT_TOKENS": "384000"}):
+            implicit_req = {
+                "model": "deepseek-v4-flash-openai",
+                "messages": [{"role": "user", "content": "中" * 1_100_000}],
+            }
+            with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=640_565):
+                self.assertTrue(_clamp_dynamic_output_headroom(implicit_req, implicit_req, allow_implicit=True))
+            self.assertEqual(implicit_req["max_tokens"], 65_536)
+
+            implicit_near_1m = {
+                "model": "deepseek-v4-flash-openai",
+                "messages": [{"role": "user", "content": "x" * 2_800_000}],
+            }
+            with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=950_000):
+                self.assertTrue(_clamp_dynamic_output_headroom(implicit_near_1m, implicit_near_1m, allow_implicit=True))
+            self.assertEqual(implicit_near_1m["max_tokens"], 1_048_576 - 81_920 - 950_000)
+
+        # Oversized explicit max_tokens (>131072, e.g. 384000 from client defaults) on OpenAI
+        # Chat/Responses is omitted so Tencent MaaS auto-manages output headroom up to ~1M input,
+        # while Anthropic /v1/messages (where max_tokens is required) keeps and clamps it.
+        from litellm.proxy.hooks.tencent_maas_adapter import _strip_oversized_openai_max_tokens
+
+        oa_384k = {"model": "deepseek-v4-flash-openai", "max_tokens": 384000, "messages": [{"role": "user", "content": "hi"}]}
+        self.assertTrue(_strip_oversized_openai_max_tokens(oa_384k, is_anthropic_call=False))
+        self.assertNotIn("max_tokens", oa_384k)
+
+        oa_64k = {"model": "deepseek-v4-flash-openai", "max_tokens": 65536, "messages": [{"role": "user", "content": "hi"}]}
+        self.assertFalse(_strip_oversized_openai_max_tokens(oa_64k, is_anthropic_call=False))
+        self.assertEqual(oa_64k["max_tokens"], 65536)
+
+        anth_384k = {"model": "deepseek-v4-flash-anthropic", "max_tokens": 384000, "messages": [{"role": "user", "content": "hi"}]}
+        self.assertFalse(_strip_oversized_openai_max_tokens(anth_384k, is_anthropic_call=True))
+        self.assertEqual(anth_384k["max_tokens"], 384000)
 
         # Very large prompt respects minimum output floor (4096) and keeps thinking.budget_tokens < max_tokens
         huge_req = {
@@ -489,6 +498,29 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertIn("alpha ", joined)
         self.assertIn("beta ", joined)
         self.assertIn("/src/gateway.py", joined)
+
+        # OpenRouter/Cline `reasoning` field and vision image blocks must both be counted
+        reasoning_and_img_req = {
+            "model": "deepseek-v4-flash-openai",
+            "messages": [
+                {"role": "assistant", "reasoning": "thought " * 20_000, "content": "ok"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 200_000}},
+                        {"type": "input_image", "image_url": "data:image/png;base64," + "B" * 200_000},
+                    ],
+                },
+            ],
+        }
+        ri_chars = _estimate_request_chars(reasoning_and_img_req)
+        self.assertGreaterEqual(ri_chars, 160_000 + 12_000)
+        self.assertLess(ri_chars, 250_000)  # must NOT count raw base64 bytes!
+        ri_frags: list[str] = []
+        img_cnt = [0]
+        _collect_text_fragments(reasoning_and_img_req["messages"], ri_frags, image_counter=img_cnt)
+        self.assertIn("thought ", "".join(ri_frags))
+        self.assertEqual(img_cnt[0], 2)
 
         oversized = {
             "model": "deepseek-v4-flash-anthropic",
@@ -582,21 +614,35 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
 
         # Tier 3: Boundary-zone payload (2.4M ~ 4.5M chars) runs off-loop via to_thread and is tokenized ONCE across hooks
         boundary_req = {
-            "model": "deepseek-v4-flash-openai",
+            "model": "deepseek-v4-flash-anthropic",
             "litellm_call_id": "call-dedupe-test-1",
             "litellm_params": {"api_base": "https://tokenhub.tencentmaas.com/v1"},
-            "max_tokens": 384000,
-            "optional_params": {"max_tokens": 384000},
+            "max_tokens": 128000,
+            "optional_params": {"max_tokens": 128000},
             "messages": [{"role": "user", "content": "b" * 2_600_000}],
         }
         with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=850_000) as mock_est:
-            await tencent_maas_adapter.async_pre_call_hook(None, None, boundary_req, "acompletion")
-            modified = await tencent_maas_adapter.async_pre_call_deployment_hook(boundary_req, "acompletion")
+            await tencent_maas_adapter.async_pre_call_hook(None, None, boundary_req, "anthropic_messages")
+            modified = await tencent_maas_adapter.async_pre_call_deployment_hook(boundary_req, "anthropic_messages")
             self.assertEqual(mock_est.call_count, 1)
             self.assertIsNotNone(modified)
             expected_avail = 1_048_576 - 81_920 - 850_000
             self.assertEqual(modified["max_tokens"], expected_avail)
             self.assertEqual(modified["optional_params"]["max_tokens"], expected_avail)
+
+        # Tier 3b: OpenAI Chat with explicit max_tokens=384000 strips oversized max_tokens from top-level & optional_params
+        oa_384k_req = {
+            "model": "deepseek-v4-flash-openai",
+            "litellm_call_id": "call-omit-384k-1",
+            "litellm_params": {"api_base": "https://tokenhub.tencentmaas.com/v1"},
+            "max_tokens": 384000,
+            "optional_params": {"max_tokens": 384000},
+            "messages": [{"role": "user", "content": "b" * 100_000}],
+        }
+        mod_oa = await tencent_maas_adapter.async_pre_call_deployment_hook(oa_384k_req, "acompletion")
+        self.assertIsNotNone(mod_oa)
+        self.assertNotIn("max_tokens", mod_oa)
+        self.assertNotIn("max_tokens", mod_oa["optional_params"])
 
         # Tier 4: Post-call failure fallback translates Tencent 1214 400001 on large DeepSeek payloads,
         # AND both singular ("which exceeds the model context limit") & plural ("exceed the model context limit")
