@@ -347,21 +347,56 @@ class TestGatewayInterventions(unittest.IsolatedAsyncioTestCase):
                 get_tokenizer.assert_not_called()
 
     async def test_tencent_anthropic_params_drop_only_malformed_fields(self):
-        from litellm.proxy.hooks.tencent_maas_adapter import TencentMaaSAdapter
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            TencentMaaSAdapter,
+            _normalize_anthropic_tool_references,
+        )
+
+        # COW fast path: clean messages return exact same list object
+        clean_msgs = [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+        self.assertIs(_normalize_anthropic_tool_references(clean_msgs), clean_msgs)
 
         request = {
             "model": "deepseek-v4-pro-anthropic",
             "api_base": "https://tokenhub.tencentmaas.com/v1",
-            "messages": [{"role": "user", "content": "hello"}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [
+                                {"type": "tool_reference", "tool_name": "mcp__chrome-devtools__new_page"}
+                            ],
+                        }
+                    ],
+                }
+            ],
             "output_config": {"effort": "high"},
-            "tools": [{"type": None, "name": None}, {"type": "function", "function": {"name": "ok"}}],
+            "tools": [
+                {"type": None, "name": None},
+                {"name": "DeferredToolPlaceholder", "defer_loading": True, "input_schema": {"type": "object"}},
+                {
+                    "name": "mcp__chrome-devtools__new_page",
+                    "defer_loading": True,
+                    "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}},
+                },
+                {"type": "function", "function": {"name": "ok"}},
+            ],
         }
         result = await TencentMaaSAdapter()._run_pre_call_deployment_hook(
             request, "anthropic_messages", is_maas=True, is_domestic=True, is_sol=False
         )
         self.assertNotIn("output_config", result)
-        self.assertEqual(len(result["tools"]), 1)
-        self.assertEqual(result["tools"][0]["type"], "function")
+        self.assertEqual(len(result["tools"]), 2)
+        self.assertEqual(result["tools"][0]["name"], "mcp__chrome-devtools__new_page")
+        self.assertNotIn("defer_loading", result["tools"][0])
+        self.assertIn("input_schema", result["tools"][0])
+        self.assertEqual(result["tools"][1]["type"], "function")
+        tr_content = result["messages"][0]["content"][0]["content"]
+        self.assertEqual(tr_content[0]["type"], "text")
+        self.assertIn("mcp__chrome-devtools__new_page", tr_content[0]["text"])
 
     def test_model_block_403_retains_permission_error_and_exposes_migration(self):
         from unittest.mock import MagicMock

@@ -1255,6 +1255,83 @@ def _sanitize_tools_in_container(
     return True
 
 
+def _normalize_anthropic_tool_references(messages: list[Any]) -> list[Any]:
+    """Copy-on-write convert Anthropic `tool_reference` blocks into plain text hints.
+
+    Claude Code returns `{"type": "tool_reference", "tool_name": "..."}` inside
+    `ToolSearch` `tool_result` blocks.  Tencent MaaS does not understand
+    `tool_reference` blocks, causing DeepSeek to treat the search result as empty
+    and spin on `ToolSearch`.  Converting them to explicit text hints lets the
+    model immediately invoke the newly-supplied tools.
+    """
+    mutated_msgs: list[Any] | None = None
+
+    def _rewrite_blocks(blocks: list[Any]) -> list[Any]:
+        out: list[Any] | None = None
+        for idx, blk in enumerate(blocks):
+            if isinstance(blk, Mapping) and blk.get("type") == "tool_reference":
+                name = str(blk.get("tool_name") or blk.get("name") or "").strip()
+                text = (
+                    f"Loaded tool: {name}. You can now call {name} directly."
+                    if name
+                    else "Loaded requested tool."
+                )
+                if out is None:
+                    out = list(blocks[:idx])
+                out.append({"type": "text", "text": text})
+            elif out is not None:
+                out.append(blk)
+        return out if out is not None else blocks
+
+    for mi, msg in enumerate(messages):
+        if not isinstance(msg, Mapping):
+            if mutated_msgs is not None:
+                mutated_msgs.append(msg)
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            if mutated_msgs is not None:
+                mutated_msgs.append(msg)
+            continue
+        new_content: list[Any] | None = None
+        for bi, blk in enumerate(content):
+            if isinstance(blk, Mapping):
+                btype = blk.get("type")
+                if btype == "tool_reference":
+                    name = str(blk.get("tool_name") or blk.get("name") or "").strip()
+                    text = (
+                        f"Loaded tool: {name}. You can now call {name} directly."
+                        if name
+                        else "Loaded requested tool."
+                    )
+                    if new_content is None:
+                        new_content = list(content[:bi])
+                    new_content.append({"type": "text", "text": text})
+                    continue
+                if btype == "tool_result" and isinstance(blk.get("content"), list):
+                    sub = blk["content"]
+                    rewritten = _rewrite_blocks(sub)
+                    if rewritten is not sub:
+                        if new_content is None:
+                            new_content = list(content[:bi])
+                        new_blk = dict(blk)
+                        new_blk["content"] = rewritten
+                        new_content.append(new_blk)
+                        continue
+            if new_content is not None:
+                new_content.append(blk)
+        if new_content is not None:
+            if mutated_msgs is None:
+                mutated_msgs = list(messages[:mi])
+            new_msg = dict(msg)
+            new_msg["content"] = new_content
+            mutated_msgs.append(new_msg)
+        elif mutated_msgs is not None:
+            mutated_msgs.append(msg)
+
+    return mutated_msgs if mutated_msgs is not None else messages
+
+
 def _sanitize_anthropic_params(container: dict[str, Any]) -> bool:
     """Remove Tencent-incompatible Anthropic fields without touching valid tools."""
     changed = False
@@ -1263,16 +1340,24 @@ def _sanitize_anthropic_params(container: dict[str, Any]) -> bool:
         changed = True
     tools = container.get("tools")
     if isinstance(tools, list):
-        kept = [
-            tool
-            for tool in tools
-            if not (
-                isinstance(tool, Mapping)
-                and tool.get("type") in (None, "")
-                and tool.get("name") in (None, "")
-            )
-        ]
-        if len(kept) != len(tools):
+        kept: list[Any] = []
+        tools_changed = False
+        for tool in tools:
+            if isinstance(tool, Mapping):
+                if tool.get("type") in (None, "") and tool.get("name") in (None, ""):
+                    tools_changed = True
+                    continue
+                if tool.get("name") == "DeferredToolPlaceholder":
+                    tools_changed = True
+                    continue
+                if "defer_loading" in tool:
+                    cleaned = dict(tool)
+                    cleaned.pop("defer_loading", None)
+                    kept.append(cleaned)
+                    tools_changed = True
+                    continue
+            kept.append(tool)
+        if tools_changed:
             if kept:
                 container["tools"] = kept
             else:
@@ -2073,6 +2158,8 @@ class TencentMaaSAdapter(CustomLogger):
             if "messages" in modified and isinstance(modified["messages"], list):
                 orig_msgs = modified["messages"]
                 sanitized_msgs = sanitize_messages(orig_msgs)
+                if is_anthropic_call:
+                    sanitized_msgs = _normalize_anthropic_tool_references(sanitized_msgs)
                 if sanitized_msgs is not orig_msgs:
                     modified["messages"] = sanitized_msgs
                     changed = True
