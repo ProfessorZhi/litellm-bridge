@@ -22,7 +22,17 @@ import json
 import os
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from contextvars import ContextVar
+from typing import NamedTuple
+
+
+class IngressInfo(NamedTuple):
+    body_bytes: int
+    public_model: str | None
+
+
+# Never trust client headers or metadata for model provenance.
+ingress_info: ContextVar[IngressInfo | None] = ContextVar("fjd_ingress", default=None)
 
 try:
     from litellm.proxy.fjd_patch_metrics import inc_patch_event as _inc_patch_event
@@ -46,7 +56,7 @@ DEFAULT_PUBLIC_MODELS = [
     "gpt-image-2.5",
 ]
 
-DEFAULT_PATH_ROUTES: Dict[str, Dict[str, str]] = {
+DEFAULT_PATH_ROUTES: dict[str, dict[str, str]] = {
     "deepseek-v4.1-flash": {
         "messages": "deepseek-v4-flash-anthropic",
         "responses": "deepseek-v4-flash-responses",
@@ -80,7 +90,7 @@ _MODEL_GRANT_PATHS = {
 }
 
 
-def _load_public_models() -> Optional[List[str]]:
+def _load_public_models() -> list[str] | None:
     raw = os.environ.get("FJD_PUBLIC_MODELS")
     if raw is None:
         return list(DEFAULT_PUBLIC_MODELS)
@@ -90,7 +100,7 @@ def _load_public_models() -> Optional[List[str]]:
     return [m.strip() for m in raw.split(",") if m.strip()]
 
 
-def _load_path_routes() -> Dict[str, Dict[str, str]]:
+def _load_path_routes() -> dict[str, dict[str, str]]:
     raw = os.environ.get("FJD_MODEL_PATH_ROUTES")
     if not raw or not raw.strip():
         return DEFAULT_PATH_ROUTES
@@ -103,7 +113,7 @@ def _load_path_routes() -> Dict[str, Dict[str, str]]:
     return DEFAULT_PATH_ROUTES
 
 
-def _extract_token(headers: List[Tuple[bytes, bytes]]) -> str:
+def _extract_token(headers: list[tuple[bytes, bytes]]) -> str:
     for k, v in headers:
         kl = k.lower()
         if kl == b"authorization":
@@ -116,7 +126,7 @@ def _extract_token(headers: List[Tuple[bytes, bytes]]) -> str:
     return ""
 
 
-def _is_master_key(headers: List[Tuple[bytes, bytes]]) -> bool:
+def _is_master_key(headers: list[tuple[bytes, bytes]]) -> bool:
     mk = (os.environ.get("LITELLM_MASTER_KEY") or "").strip().strip('"').strip("'")
     if not mk:
         return False
@@ -133,7 +143,7 @@ def _skip_json_ws(buf: bytes, i: int, limit: int) -> int:
     return i
 
 
-def _scan_json_string_end(buf: bytes, quote_idx: int, limit: int) -> Tuple[int, bool]:
+def _scan_json_string_end(buf: bytes, quote_idx: int, limit: int) -> tuple[int, bool]:
     """Return (index_after_closing_quote, has_backslash), or (-1, False) if incomplete within limit."""
     i = quote_idx + 1
     has_escape = False
@@ -151,8 +161,9 @@ def _scan_json_string_end(buf: bytes, quote_idx: int, limit: int) -> Tuple[int, 
 
 def _try_fast_rewrite_top_level_model(
     body: bytes,
-    target_map: Dict[bytes, bytes],
-) -> Optional[bytes]:
+    target_map: dict[bytes, bytes],
+    scope: dict | None = None,
+) -> bytes | None:
     """Byte-level top-level JSON `"model"` rewriter (first 4 KB scan).
 
     Returns:
@@ -203,6 +214,8 @@ def _try_fast_rewrite_top_level_model(
             val_bytes = body[val_start:val_end]
             target = target_map.get(val_bytes)
             if target is not None and target != val_bytes:
+                if scope is not None:
+                    scope["_fjd_public_model"] = val_bytes.decode("utf-8")
                 return body[:val_start] + target + body[val_end:]
             return body
 
@@ -247,13 +260,13 @@ class FJDModelRouterMiddleware:
         self.path_routes = _load_path_routes()
         team_re = os.environ.get("FJD_TEAM_MODEL_REGEX", DEFAULT_TEAM_MODEL_REGEX).strip()
         self.team_model_re = re.compile(team_re) if team_re else None
-        self._route_needles: Tuple[bytes, ...] = tuple(
-            k.encode("utf-8") for k in self.path_routes.keys() if isinstance(k, str) and k
+        self._route_needles: tuple[bytes, ...] = tuple(
+            k.encode("utf-8") for k in self.path_routes if isinstance(k, str) and k
         )
         # Precompute {kind: {orig_model_bytes: target_model_bytes}} for zero-JSON-parse routing
-        self._kind_target_maps: Dict[str, Dict[bytes, bytes]] = {}
+        self._kind_target_maps: dict[str, dict[bytes, bytes]] = {}
         for kind in ("messages", "responses", "chat"):
-            tmap: Dict[bytes, bytes] = {}
+            tmap: dict[bytes, bytes] = {}
             for req_model, route_map in self.path_routes.items():
                 if not isinstance(req_model, str) or not isinstance(route_map, dict):
                     continue
@@ -262,8 +275,9 @@ class FJDModelRouterMiddleware:
                     tmap[req_model.encode("utf-8")] = target.encode("utf-8")
             self._kind_target_maps[kind] = tmap
 
-    def _rewrite_post_body(self, path: str, scope: dict, body: bytes) -> Tuple[dict, bytes]:
+    def _rewrite_post_body(self, path: str, scope: dict, body: bytes) -> tuple[dict, bytes]:
         new_body = body
+        scope = dict(scope, _fjd_body_bytes=len(body), _fjd_public_model=None)
         if path in _POST_PATH_KIND and body and self._route_needles:
             t0 = time.perf_counter()
             kind = _POST_PATH_KIND[path]
@@ -271,7 +285,7 @@ class FJDModelRouterMiddleware:
             stage = "rewrite_fast"
             if target_map:
                 # Fast path 1: O(1) top-level "model" scan in first 4 KB (0 dict allocations)
-                fast_res = _try_fast_rewrite_top_level_model(body, target_map)
+                fast_res = _try_fast_rewrite_top_level_model(body, target_map, scope)
                 if fast_res is not None:
                     new_body = fast_res
                     _inc_patch_event(
@@ -291,6 +305,7 @@ class FJDModelRouterMiddleware:
                                 if target and target != req_model:
                                     payload["model"] = target
                                     new_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                                    scope["_fjd_public_model"] = req_model
                     except Exception:
                         new_body = body
                     _inc_patch_event(
@@ -318,7 +333,7 @@ class FJDModelRouterMiddleware:
                 payload = json.loads(body)
                 if isinstance(payload, dict) and isinstance(payload.get("models"), list):
                     orig_models = payload["models"]
-                    expanded: List[str] = []
+                    expanded: list[str] = []
                     seen = set()
                     changed = False
                     for m in orig_models:
@@ -346,8 +361,8 @@ class FJDModelRouterMiddleware:
             _observe_patch_duration("fjd_model_router", "grant_expand", time.perf_counter() - t0)
         return scope, new_body
 
-    async def _read_and_rewrite_body(self, path: str, scope: dict, receive) -> Tuple[dict, bytes]:
-        chunks: List[bytes] = []
+    async def _read_and_rewrite_body(self, path: str, scope: dict, receive) -> tuple[dict, bytes]:
+        chunks: list[bytes] = []
         while True:
             msg = await receive()
             chunk = msg.get("body", b"")
@@ -367,12 +382,12 @@ class FJDModelRouterMiddleware:
         path = (scope.get("path") or "").rstrip("/")
 
         # 1. Inbound POST path-based model auto-routing & key/team/user grant expansion
-        if method == "POST" and self.path_routes and (path in _POST_PATH_KIND or path in _MODEL_GRANT_PATHS):
+        if method == "POST" and (path in _POST_PATH_KIND or (self.path_routes and path in _MODEL_GRANT_PATHS)):
             # All temporary buffers (chunks, msg, body, payload) go out of scope as soon as
             # _read_and_rewrite_body returns; pending_body is cleared on first downstream read
             # so 0 bytes remain pinned during 10-60s SSE streaming responses.
             scope, pending_body = await self._read_and_rewrite_body(path, scope, receive)
-            holder: List[Optional[bytes]] = [pending_body]
+            holder: list[bytes | None] = [pending_body]
             del pending_body
 
             async def _replay_receive():
@@ -385,7 +400,12 @@ class FJDModelRouterMiddleware:
                 # are NEVER prematurely aborted!
                 return await receive()
 
-            await self.app(scope, _replay_receive, send)
+            info = IngressInfo(scope.pop("_fjd_body_bytes"), scope.pop("_fjd_public_model"))
+            token = ingress_info.set(info)
+            try:
+                await self.app(scope, _replay_receive, send)
+            finally:
+                ingress_info.reset(token)
             return
 
         # 2. Outbound GET /v1/models whitelist filtering (non-master keys only)
@@ -393,7 +413,7 @@ class FJDModelRouterMiddleware:
             qs = (scope.get("query_string") or b"").decode("latin-1", "ignore")
             if "include_all=true" not in qs and not _is_master_key(scope.get("headers", [])):
                 resp_start = None
-                resp_chunks: List[bytes] = []
+                resp_chunks: list[bytes] = []
 
                 async def _capture_send(message):
                     nonlocal resp_start
@@ -420,7 +440,7 @@ class FJDModelRouterMiddleware:
 
         await self.app(scope, receive, send)
 
-    def _filter_models_json(self, raw: bytes, resp_start: Optional[dict]) -> bytes:
+    def _filter_models_json(self, raw: bytes, resp_start: dict | None) -> bytes:
         if not resp_start or resp_start.get("status", 200) != 200:
             return raw
         t0 = time.perf_counter()

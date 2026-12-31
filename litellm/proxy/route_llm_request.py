@@ -163,6 +163,17 @@ def _is_a2a_agent_model(model_name: object) -> bool:
     return isinstance(model_name, str) and model_name.startswith("a2a/")
 
 
+class _ModelBlockedError(litellm.PermissionDeniedError):
+    # Preserve the exact legacy 403 JSON envelope while carrying actionable SDK hints.
+    headers = {
+        "x-litellm-error-code": "model_blocked",
+        "x-litellm-error-hint": "Do not retry. Select an available model from /v1/models.",
+        "x-should-retry": "false",
+        "retryable": "false",
+        "link": '</v1/models>; rel="alternate"',
+    }
+
+
 def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object, team_id: str | None) -> None:
     if not isinstance(model_name, str) or not model_name:
         return
@@ -170,12 +181,14 @@ def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object,
         return
     deployments: Final = llm_router.registry().deployments(model_name=model_name, team_id=team_id) or []
     if llm_router.health().all_blocked(deployments):
-        raise litellm.PermissionDeniedError(
+        raise _ModelBlockedError(
             message="Model is blocked",
+            body={"error": {"code": "model_blocked", "retryable": False, "models": "/v1/models"}},
             model=model_name,
             llm_provider="",
             response=httpx.Response(
                 status_code=403,
+                headers=_ModelBlockedError.headers,
                 request=httpx.Request(method="POST", url="https://github.com/BerriAI/litellm"),
             ),
         )

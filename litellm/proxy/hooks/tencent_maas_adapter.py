@@ -16,28 +16,36 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+import base64
+import binascii
 import hashlib
-import logging
-import threading
-
 import json
+import logging
 import os
+import threading
 import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, NamedTuple
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy.fjd_model_router import ingress_info
 from litellm.types.utils import CallTypes
 
 try:
     from litellm.proxy.fjd_patch_metrics import (
         inc_patch_event as _inc_patch_event,
+    )
+    from litellm.proxy.fjd_patch_metrics import (
         observe_patch_duration as _observe_patch_duration,
+    )
+    from litellm.proxy.fjd_patch_metrics import (
         set_tokenizer_cache_entries as _set_tokenizer_cache_entries,
     )
 except Exception:
@@ -61,7 +69,7 @@ _RECENT_TOKEN_ESTS_MAX = 128
 # NEVER retains prompt text strings.
 _CHUNK_TOKEN_CACHE: OrderedDict[tuple[int, bytes], int] = OrderedDict()
 _CHUNK_TOKEN_CACHE_LOCK = threading.Lock()
-_TOKENIZER_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_TOKENIZER_EXECUTOR: ThreadPoolExecutor | None = None
 _TOKENIZER_EXECUTOR_PID: int = -1
 _TOKENIZER_EXECUTOR_LOCK = threading.Lock()
 
@@ -127,7 +135,7 @@ def _chunk_hash_key(chunk: str) -> tuple[int, bytes]:
     return (len(chunk), digest)
 
 
-def _chunk_cache_get(key: tuple[int, bytes]) -> Optional[int]:
+def _chunk_cache_get(key: tuple[int, bytes]) -> int | None:
     if _chunk_cache_max_entries() <= 0:
         return None
     with _CHUNK_TOKEN_CACHE_LOCK:
@@ -255,7 +263,7 @@ def _400001_fallback_min_chars() -> int:
         return 1_800_000
 
 
-def _extract_cache_call_id(kwargs: Mapping[str, Any]) -> Optional[str]:
+def _extract_cache_call_id(kwargs: Mapping[str, Any]) -> str | None:
     cid = kwargs.get("litellm_call_id")
     if isinstance(cid, str) and cid:
         return cid
@@ -274,7 +282,7 @@ def _extract_cache_call_id(kwargs: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def _get_cached_token_est(kwargs: Mapping[str, Any], chars: int) -> Optional[int]:
+def _get_cached_token_est(kwargs: Mapping[str, Any], chars: int) -> int | None:
     cid = _extract_cache_call_id(kwargs)
     if not cid:
         return None
@@ -363,8 +371,13 @@ def _max_completion_tokens_cap(kwargs: Mapping[str, Any]) -> int:
     return cap
 
 
+def _has_thinking(request: Mapping[str, Any]) -> bool:
+    opt = request.get("optional_params")
+    return request.get("thinking") is not None or (isinstance(opt, Mapping) and opt.get("thinking") is not None)
+
+
 def _clamp_token_limits(container: dict[str, Any], cap: int) -> bool:
-    if cap <= 0:
+    if cap <= 0 or _has_thinking(container):
         return False
     changed = False
     for key in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
@@ -372,17 +385,6 @@ def _clamp_token_limits(container: dict[str, Any], cap: int) -> bool:
         if isinstance(val, int) and val > cap:
             container[key] = cap
             changed = True
-    if changed:
-        thinking = container.get("thinking")
-        if isinstance(thinking, dict):
-            bt = thinking.get("budget_tokens")
-            if isinstance(bt, int) and bt >= cap:
-                if cap <= 2048:
-                    container.pop("thinking", None)
-                else:
-                    t_copy = dict(thinking)
-                    t_copy["budget_tokens"] = max(1024, cap - 1024)
-                    container["thinking"] = t_copy
     return changed
 
 
@@ -463,7 +465,7 @@ def _collect_text_fragments(
     val: Any,
     out: list[str],
     depth: int = 0,
-    image_counter: Optional[list[int]] = None,
+    image_counter: list[int] | None = None,
 ) -> None:
     if val is None or depth > 6:
         return
@@ -513,7 +515,7 @@ def _estimate_input_tokens(
     kwargs: Mapping[str, Any],
     chars: int,
     *,
-    safe_threshold: Optional[int] = None,
+    safe_threshold: int | None = None,
 ) -> int:
     # DoS shield: payloads above fast-reject threshold (>4.5M chars => >1.125M tokens even at 4 chars/tok)
     # must never invoke BPE tokenizer.encode() to avoid CPU/memory runaway on giant loops.
@@ -673,13 +675,25 @@ def _implicit_inject_cap() -> int:
         return 65536
 
 
+def _context_window() -> int:
+    try:
+        return int(os.getenv("TENCENT_MAAS_CONTEXT_WINDOW", "1048576"))
+    except ValueError:
+        return 1_048_576
+
+
+class _Headroom(NamedTuple):
+    window: int
+    budget: int
+    preferred: int
+    requested: int
+    implicit: bool
+
+
 def _resolve_headroom_params(
     container: Mapping[str, Any], *, allow_implicit: bool = False
-) -> Optional[tuple[int, int, int, bool]]:
-    try:
-        ctx_window = int(os.getenv("TENCENT_MAAS_CONTEXT_WINDOW", "1048576").strip())
-    except ValueError:
-        ctx_window = 1048576
+) -> _Headroom | None:
+    ctx_window = _context_window()
     if ctx_window <= 0:
         return None
 
@@ -707,21 +721,27 @@ def _resolve_headroom_params(
         max_requested = implicit
         is_implicit = True
 
-    budget = ctx_window - max(margin, 0)
-    if budget <= min_output:
-        return None
-    return budget, min_output, max_requested, is_implicit
+    return _Headroom(ctx_window, ctx_window - max(margin, 256), min_output, max_requested, is_implicit)
 
 
 def _apply_headroom_limit(
     container: dict[str, Any],
     root_kwargs: Mapping[str, Any],
-    available: int,
-    *,
-    min_output: int,
-    is_implicit: bool,
+    params: _Headroom,
+    est_input: int,
 ) -> bool:
-    if not is_implicit:
+    # The preferred output floor must never consume the last 256 tokens.
+    remaining = params.window - est_input - 256
+    available = min(remaining, max(params.preferred, params.budget - est_input))
+    if params.requested <= available:
+        return False
+    if available < 2048:
+        raise _make_context_length_exceeded_exception(
+            f"Estimated input {est_input} tokens leaves {max(0, remaining)} tokens after the "
+            f"256-token reserve in the {params.window}-token model window. "
+            "Automatic shortening requires at least 2048 tokens. Please compact the conversation."
+        )
+    if not params.implicit:
         return _clamp_token_limits(container, available)
     # Upstream Tencent MaaS defaults omitted max_tokens to 384,000; inject a safe
     # bounded output limit (capped at TENCENT_MAAS_IMPLICIT_INJECT_CAP, default 65536)
@@ -733,8 +753,7 @@ def _apply_headroom_limit(
         else "max_tokens"
     )
     inject_cap = _implicit_inject_cap()
-    target_limit = max(min_output, min(available, inject_cap)) if inject_cap > 0 else available
-    container[target_key] = target_limit
+    container[target_key] = min(available, inject_cap) if inject_cap > 0 else available
     return True
 
 
@@ -742,52 +761,36 @@ def _clamp_dynamic_output_headroom(
     container: dict[str, Any],
     root_kwargs: Mapping[str, Any],
     *,
-    precomputed_est_input: Optional[int] = None,
+    precomputed_est_input: int | None = None,
     allow_implicit: bool = False,
 ) -> bool:
-    # Temporary workaround for upstream strict (input + max_tokens > 1Mi) 400001 rejection;
-    # remove once upstream restores automatic max_tokens clamping or standard context errors.
     params = _resolve_headroom_params(container, allow_implicit=allow_implicit)
-    if params is None:
+    if params is None or _has_thinking(root_kwargs) or _has_thinking(container) or not _is_dynamic_headroom_enabled():
         return False
-    budget, min_output, max_requested, is_implicit = params
-
-    chars = _estimate_request_chars(root_kwargs)
-    if ((chars * 3) // 4) + max_requested <= budget:
-        return False
-
-    est_input = (
-        precomputed_est_input
-        if precomputed_est_input is not None
-        else _estimate_input_tokens(root_kwargs, chars)
-    )
-    available = max(min_output, budget - est_input)
-    if max_requested <= available:
-        return False
-
-    return _apply_headroom_limit(
-        container, root_kwargs, available, min_output=min_output, is_implicit=is_implicit
-    )
+    est_input = precomputed_est_input
+    if est_input is None:
+        chars = _estimate_request_chars(root_kwargs)
+        if ((chars * 3) // 4) + params.requested <= params.budget:
+            return False
+        est_input = _estimate_input_tokens(root_kwargs, chars)
+    return _apply_headroom_limit(container, root_kwargs, params, est_input)
 
 
 async def _async_clamp_dynamic_output_headroom(
     container: dict[str, Any],
     root_kwargs: Mapping[str, Any],
     *,
-    precomputed_est_input: Optional[int] = None,
+    precomputed_est_input: int | None = None,
     allow_implicit: bool = False,
-) -> tuple[bool, Optional[int]]:
+) -> tuple[bool, int | None]:
     params = _resolve_headroom_params(container, allow_implicit=allow_implicit)
-    if params is None or not _is_dynamic_headroom_enabled():
+    if params is None or _has_thinking(root_kwargs) or _has_thinking(container) or not _is_dynamic_headroom_enabled():
         return False, precomputed_est_input
-    budget, min_output, max_requested, is_implicit = params
-
-    chars = _estimate_request_chars(root_kwargs)
-    if ((chars * 3) // 4) + max_requested <= budget:
-        return False, precomputed_est_input
-
     est_input = precomputed_est_input
     if est_input is None:
+        chars = _estimate_request_chars(root_kwargs)
+        if ((chars * 3) // 4) + params.requested <= params.budget:
+            return False, None
         est_input = _get_cached_token_est(root_kwargs, chars)
     if est_input is None:
         fast_reject = _fast_reject_chars()
@@ -796,19 +799,13 @@ async def _async_clamp_dynamic_output_headroom(
         else:
             # Safe headroom threshold: if conservatively well below (budget - max_requested),
             # no clamping is needed; if above, exact streaming BPE computes precise headroom.
-            safe_headroom = max(0, budget - max_requested)
+            safe_headroom = max(0, params.budget - params.requested)
             est_input = await _run_in_tokenizer_executor(
                 lambda: _estimate_input_tokens(root_kwargs, chars, safe_threshold=safe_headroom)
             )
             _set_cached_token_est(root_kwargs, chars, est_input)
 
-    available = max(min_output, budget - est_input)
-    if max_requested <= available:
-        return False, est_input
-
-    clamped = _apply_headroom_limit(
-        container, root_kwargs, available, min_output=min_output, is_implicit=is_implicit
-    )
+    clamped = _apply_headroom_limit(container, root_kwargs, params, est_input)
     if clamped:
         _inc_patch_event("tencent_maas_adapter", "headroom_clamped")
     return clamped, est_input
@@ -864,9 +861,12 @@ def _estimate_messages_chars(messages: Any) -> int:
     return _estimate_value_chars(messages, depth=0)
 
 
-def _make_context_length_exceeded_exception(message: str) -> Any:
+def _make_context_length_exceeded_exception(message: str, *, input_limit: int | None = None) -> Any:
     """Build a ProxyException with HTTP 400 and OpenAI JSON error.code='context_length_exceeded'."""
     from litellm.proxy._types import ProxyException
+
+    if input_limit is not None:
+        message += f" Gateway input limit: {input_limit} tokens. Model total window: {_context_window()} tokens."
 
     class _ContextLengthExceededProxyException(ProxyException):
         def to_dict(self) -> dict:
@@ -883,7 +883,75 @@ def _make_context_length_exceeded_exception(message: str) -> Any:
     )
 
 
-def _check_input_token_limit_fast(kwargs: Mapping[str, Any]) -> Optional[tuple[int, int]]:
+def _image_fields(request: Mapping[str, Any], *, max_nodes: int | None = None) -> Iterator[tuple[dict, str]]:
+    """Visit only media slots, never arbitrary tool arguments, schemas or prompt strings."""
+
+    def walk(items: Any, depth: int) -> Iterator[tuple[dict, str]]:
+        nonlocal max_nodes
+        if depth > 3 or not isinstance(items, list):
+            return
+        for item in items:
+            if max_nodes is not None:
+                if max_nodes == 0:
+                    return
+                max_nodes -= 1
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind in ("image_url", "input_image"):
+                image = item.get("image_url")
+                if isinstance(image, dict) and isinstance(image.get("url"), str):
+                    yield image, "url"
+                elif isinstance(image, str):
+                    yield item, "image_url"
+            elif kind == "image":
+                source = item.get("source")
+                if isinstance(source, dict) and source.get("type") == "base64" and isinstance(source.get("data"), str):
+                    yield source, "data"
+            else:
+                yield from walk(item.get("content"), depth + 1)
+                yield from walk(item.get("output"), depth + 1)
+
+    for key in ("messages", "input"):
+        yield from walk(request.get(key), 0)
+
+
+def _correct_inline_images(request: Mapping[str, Any]) -> None:
+    for field, key in islice(_image_fields(request, max_nodes=4096), 64):
+        value = field[key]
+        start = 0
+        if value[:5].lower() == "data:":
+            start = value.find(",", 5, 96) + 1
+            if not start or not value[:start].lower().endswith(";base64,") or value[5:start].count(";") != 1:
+                continue
+        elif ":" in value[:32]:
+            continue
+        try:
+            header = base64.b64decode(value[start:start + 16], validate=True)
+        except (ValueError, binascii.Error):
+            continue
+        if header.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif header.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        elif header.startswith((b"GIF87a", b"GIF89a")):
+            mime = "image/gif"
+        elif header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+            mime = "image/webp"
+        else:
+            continue
+        if key == "data":
+            if start:
+                field[key] = value[start:]
+            if field.get("media_type") != mime:
+                field["media_type"] = mime
+        else:
+            prefix = f"data:{mime};base64,"
+            if not value.startswith(prefix):
+                field[key] = prefix + value[start:]
+
+
+def _check_input_token_limit_fast(kwargs: Mapping[str, Any]) -> tuple[int, int] | None:
     """Run O(n) character-count guards before touching tokenizer.encode().
 
     Returns ``(chars, max_input)`` only when the payload falls in the boundary zone
@@ -895,29 +963,33 @@ def _check_input_token_limit_fast(kwargs: Mapping[str, Any]) -> Optional[tuple[i
         max_input = int(env_raw)
     except ValueError:
         max_input = 1040000
-    if max_input <= 0:
-        return None
-    chars = _estimate_request_chars(kwargs)
-    # Physical byte-size fast-fail (413001 guard) before hitting upstream
+    # Keep the wire-size guard independent of tokenizer settings and image token weights.
     max_bytes_raw = os.getenv("TENCENT_MAAS_MAX_BODY_BYTES", "12000000").strip()
     try:
         max_body_bytes = int(max_bytes_raw)
     except ValueError:
         max_body_bytes = 12_000_000
-    if max_body_bytes > 0 and chars > max_body_bytes:
-        raise _make_context_length_exceeded_exception(
-            f"prompt is too long: request body too large (~{chars / 1_000_000:.1f} MB > {max_body_bytes / 1_000_000:.1f} MB limit). "
-            "Please reduce attachment/input size or compact the conversation."
-        )
+    if max_body_bytes > 0:
+        info = ingress_info.get()
+        # Outside ASGI, inline Base64 lengths alone give a conservative byte lower bound.
+        size = info.body_bytes if info else sum(len(field[key]) for field, key in _image_fields(kwargs))
+        if size > max_body_bytes:
+            raise _make_context_length_exceeded_exception(
+                f"prompt is too long: request body too large (at least {size} bytes > {max_body_bytes} bytes). "
+                "Please reduce attachment/input size or compact the conversation."
+            )
+    if max_input <= 0:
+        return None
+    chars = _estimate_request_chars(kwargs)
     # DoS shield: > 4.5M chars is mathematically > 1.125M tokens even at 4 chars/token;
     # fast-reject without running tokenizer.encode().
     fast_reject = _fast_reject_chars()
     if fast_reject > 0 and chars > fast_reject:
         est_toks = chars // 3
         raise _make_context_length_exceeded_exception(
-            f"prompt is too long: this model's maximum context length is 1048576 tokens "
-            f"(estimated ~{est_toks} tokens from {chars} chars). "
-            "Please compact the conversation or shorten the input."
+            f"prompt is too long: estimated ~{est_toks} tokens from {chars} chars "
+            f"(fast rejection threshold: {fast_reject} chars). Please compact the conversation.",
+            input_limit=max_input,
         )
     # Fast path: < 2.4M chars rarely exceeds 1M tokens; skip tokenizer overhead
     if chars < 2_400_000:
@@ -925,7 +997,7 @@ def _check_input_token_limit_fast(kwargs: Mapping[str, Any]) -> Optional[tuple[i
     return chars, max_input
 
 
-def _check_input_token_limit(kwargs: Mapping[str, Any]) -> Optional[int]:
+def _check_input_token_limit(kwargs: Mapping[str, Any]) -> int | None:
     """Fast-fail obvious >1Mi payloads with standard context_length_exceeded instead of 10s 400001."""
     boundary = _check_input_token_limit_fast(kwargs)
     if boundary is None:
@@ -934,13 +1006,13 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> Optional[int]:
     toks = _estimate_input_tokens(kwargs, chars)
     if toks > max_input:
         raise _make_context_length_exceeded_exception(
-            f"prompt is too long: this model's maximum context length is 1048576 tokens (estimated {toks} tokens). "
-            "Please compact the conversation or shorten the input."
+            f"prompt is too long: estimated {toks} input tokens. Please compact the conversation.",
+            input_limit=max_input,
         )
     return toks
 
 
-async def _async_check_input_token_limit(kwargs: Mapping[str, Any]) -> Optional[int]:
+async def _async_check_input_token_limit(kwargs: Mapping[str, Any]) -> int | None:
     """Async variant that runs boundary-zone BPE tokenization on a dedicated 1-thread executor."""
     boundary = _check_input_token_limit_fast(kwargs)
     if boundary is None:
@@ -955,8 +1027,8 @@ async def _async_check_input_token_limit(kwargs: Mapping[str, Any]) -> Optional[
         _set_cached_token_est(kwargs, chars, toks)
     if toks > max_input:
         raise _make_context_length_exceeded_exception(
-            f"prompt is too long: this model's maximum context length is 1048576 tokens (estimated {toks} tokens). "
-            "Please compact the conversation or shorten the input."
+            f"prompt is too long: estimated {toks} input tokens. Please compact the conversation.",
+            input_limit=max_input,
         )
     return toks
 
@@ -976,7 +1048,7 @@ def _is_domestic_non_openai(kwargs: Mapping[str, Any]) -> bool:
 
 
 def _supports_anthropic_web_search(
-    kwargs: Mapping[str, Any], call_type: Optional[CallTypes]
+    kwargs: Mapping[str, Any], call_type: CallTypes | None
 ) -> bool:
     """Allow native web_search passthrough on Tencent TokenHub CN for:
     - Anthropic Messages (/v1/messages)
@@ -1110,30 +1182,75 @@ _TENCENT_RESPONSES_UNSUPPORTED_INPUT_TYPES = frozenset(
 )
 
 
-def _has_unsupported_tencent_responses_features(data: Mapping[str, Any]) -> bool:
-    """Detect OpenAI Responses v2 extensions rejected with 400001 by Tencent TokenHub /v1/responses
-    (namespace/custom tools, developer.tools, custom_tool_call, encrypted_content)."""
+def _has_unsupported_tencent_responses_features(data: Mapping[str, Any]) -> str | None:
+    """Return the first unsupported field path, never its value."""
     tools = data.get("tools")
     if isinstance(tools, list):
-        for tool in tools:
+        for index, tool in enumerate(tools):
             if not isinstance(tool, Mapping):
                 continue
             t_type = str(tool.get("type") or "").lower()
             if t_type and t_type not in _TENCENT_RESPONSES_ALLOWED_TOOL_TYPES:
-                return True
+                return f"tools[{index}].type"
     inp = data.get("input")
     if isinstance(inp, list):
-        for item in inp:
+        for index, item in enumerate(inp):
             if not isinstance(item, Mapping):
                 continue
             i_type = str(item.get("type") or "").lower()
             if i_type in _TENCENT_RESPONSES_UNSUPPORTED_INPUT_TYPES:
-                return True
+                return f"input[{index}].type"
             if isinstance(item.get("tools"), list) and item.get("tools"):
-                return True
+                return f"input[{index}].tools"
             if item.get("encrypted_content"):
-                return True
-    return False
+                return f"input[{index}].encrypted_content"
+    return None
+
+
+def _is_deepseek_responses_call(data: Mapping[str, Any], call_type: str) -> bool:
+    return (
+        str(call_type).lower() in ("aresponses", "responses", "calltypes.aresponses", "calltypes.responses")
+        and isinstance(data.get("model"), str)
+        and "deepseek" in data["model"].lower()
+    )
+
+
+async def _route_responses(data: dict[str, Any], call_type: str, auth: Any) -> bool:
+    """Return True when bridging an incompatible native request without rewriting its input."""
+    if not _is_deepseek_responses_call(data, call_type):
+        return False
+    if not data["model"].lower().endswith("-responses"):
+        _rewrite_responses_openai_alias(data, call_type, auth)
+        return False
+    field = _has_unsupported_tencent_responses_features(data)
+    if not field:
+        return False
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+
+    info = ingress_info.get()
+    target = "deepseek-v4-flash-openai"
+    router = proxy_server.llm_router
+    if (
+        info and info.public_model == "deepseek-v4.1-flash"
+        and data["model"] == "deepseek-v4-flash-responses"
+        and os.getenv("TENCENT_MAAS_RESPONSES_AUTO_ROUTE", "true").strip().lower() not in ("0", "false", "no", "off")
+        and router is not None and auth is not None
+        and target in router.registry().names(kind="group_set")
+    ):
+        await can_key_call_resolved_model(
+            model=target, llm_model_list=router.registry().all(), valid_token=auth, llm_router=router
+        )
+        data["model"] = target
+        return True
+    raise ProxyException(
+        message=f"{field} is unsupported on the native Responses endpoint. Remove the field or select a compatible model from /v1/models.",
+        type="invalid_request_error",
+        param=field,
+        code=400,
+    )
 
 
 def _rewrite_responses_openai_alias(
@@ -1141,16 +1258,12 @@ def _rewrite_responses_openai_alias(
 ) -> bool:
     if os.getenv("TENCENT_MAAS_RESPONSES_AUTO_ROUTE", "true").strip().lower() in ("0", "false", "no", "off"):
         return False
-    ct = str(call_type or "").lower()
-    if ct not in ("aresponses", "responses", "calltypes.aresponses", "calltypes.responses"):
+    if not _is_deepseek_responses_call(data, call_type):
         return False
-    model = data.get("model")
-    if not isinstance(model, str):
-        return False
-    lower = model.lower()
-    if "deepseek" not in lower or not lower.endswith("-openai"):
-        return False
+    model = data["model"]
     if _has_unsupported_tencent_responses_features(data):
+        return False
+    if not model.lower().endswith("-openai"):
         return False
 
     shared_fallback = os.getenv("TENCENT_MAAS_DEEPSEEK_RESPONSES_MODEL", "deepseek-v4-flash-responses").strip()
@@ -1355,7 +1468,7 @@ def sanitize_messages(messages: Any) -> Any:
         pass
 
     any_changed = messages is not orig_messages
-    cleaned: Optional[list[dict[str, Any]]] = None
+    cleaned: list[dict[str, Any]] | None = None
     for idx, raw in enumerate(messages):
         if not isinstance(raw, dict):
             if cleaned is None:
@@ -1392,7 +1505,7 @@ def _build_redacted_shape(kwargs: Mapping[str, Any], error_str: str) -> dict[str
             entry: dict[str, Any] = {
                 "idx": idx,
                 "role": m.get("role"),
-                "keys": sorted(str(k) for k in m.keys()),
+                "keys": sorted(str(k) for k in m),
                 "content_type": type(content).__name__,
                 "content_len": len(content) if isinstance(content, (str, list)) else 0,
             }
@@ -1400,10 +1513,32 @@ def _build_redacted_shape(kwargs: Mapping[str, Any], error_str: str) -> dict[str
                 entry["tool_calls_count"] = len(m["tool_calls"])
                 if m["tool_calls"] and isinstance(m["tool_calls"][0], dict):
                     tc0 = m["tool_calls"][0]
-                    entry["tc0_keys"] = sorted(str(k) for k in tc0.keys())
+                    entry["tc0_keys"] = sorted(str(k) for k in tc0)
                     if isinstance(tc0.get("function"), dict):
-                        entry["tc0_fn_keys"] = sorted(str(k) for k in tc0["function"].keys())
+                        entry["tc0_fn_keys"] = sorted(str(k) for k in tc0["function"])
             msg_shapes.append(entry)
+
+    inputs = kwargs.get("input")
+    input_shapes = []
+    input_types = _TENCENT_RESPONSES_UNSUPPORTED_INPUT_TYPES | {
+        "message", "reasoning", "function_call", "function_call_output", "compaction", "input_image", "input_text"
+    }
+    if isinstance(inputs, list):
+        for item in inputs[:60]:
+            if not isinstance(item, dict):
+                input_shapes.append({"type": type(item).__name__})
+                continue
+            kind, role = item.get("type"), item.get("role")
+            content = item.get("content")
+            nested = item.get("tools")
+            input_shapes.append({
+                "type": kind if isinstance(kind, str) and kind in input_types else "other",
+                "role": role if role in ("developer", "system", "user", "assistant", "tool") else None,
+                "content_type": type(content).__name__,
+                "content_len": len(content) if isinstance(content, (str, list)) else 0,
+                "tools_count": len(nested) if isinstance(nested, list) else 0,
+                "has_encrypted_content": bool(item.get("encrypted_content")),
+            })
 
     tools = kwargs.get("tools")
     tool_summary: list[dict[str, Any]] = []
@@ -1415,12 +1550,12 @@ def _build_redacted_shape(kwargs: Mapping[str, Any], error_str: str) -> dict[str
                     {
                         "type": t.get("type"),
                         "name": fn.get("name"),
-                        "fn_keys": sorted(str(k) for k in fn.keys()),
+                        "fn_keys": sorted(str(k) for k in fn),
                     }
                 )
 
     opt = kwargs.get("optional_params")
-    opt_keys = sorted(str(k) for k in opt.keys()) if isinstance(opt, Mapping) else []
+    opt_keys = sorted(str(k) for k in opt) if isinstance(opt, Mapping) else []
 
     return {
         "ts": datetime.now(_CST).isoformat(),
@@ -1429,6 +1564,9 @@ def _build_redacted_shape(kwargs: Mapping[str, Any], error_str: str) -> dict[str
         "api_base": _extract_api_base(kwargs),
         "messages_count": len(messages) if isinstance(messages, list) else 0,
         "messages_shape": msg_shapes,
+        "input_type": type(inputs).__name__,
+        "input_count": len(inputs) if isinstance(inputs, list) else 0,
+        "input_shape": input_shapes,
         "tools_count": len(tools) if isinstance(tools, list) else 0,
         "tools_summary": tool_summary,
         "optional_param_keys": opt_keys,
@@ -1662,18 +1800,20 @@ class TencentMaaSAdapter(CustomLogger):
         t0 = time.perf_counter()
         try:
             _rewrite_anthropic_openai_alias(data, call_type)
-            _rewrite_responses_openai_alias(data, call_type, user_api_key_dict)
+            bridged = await _route_responses(data, call_type, user_api_key_dict)
             _rewrite_deepseek_default_search_alias(data, call_type, user_api_key_dict)
             _ensure_json_keyword_if_needed(data)
-            _rewrite_codex_compaction_input(data)
+            if not bridged:
+                _rewrite_codex_compaction_input(data)
             _guard_codex_browser_complete(data, call_type)
             if _is_domestic_non_openai(data):
                 _strip_unsupported_params(data, _DOMESTIC_UNSUPPORTED_PARAMS)
             if _is_sol_or_basispoints(data) and str(call_type or "").lower().startswith("anthropic_messages"):
                 _sanitize_tools_in_container(data)
             model_name = str(data.get("model") or "").lower()
-            if any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro")):
+            if any(k in model_name for k in ("deepseek", "v4.1flash", "v4pro")) or _is_tencent_maas(data):
                 await _async_check_input_token_limit(data)
+                _correct_inline_images(data)
             return data
         finally:
             _observe_patch_duration("tencent_maas_adapter", "pre_call_hook", time.perf_counter() - t0)
@@ -1725,11 +1865,11 @@ class TencentMaaSAdapter(CustomLogger):
             },
         ]
         for ev in events:
-            yield f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+            yield f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode()
 
     async def async_pre_call_deployment_hook(
-        self, kwargs: dict[str, Any], call_type: Optional[CallTypes]
-    ) -> Optional[dict[str, Any]]:
+        self, kwargs: dict[str, Any], call_type: CallTypes | None
+    ) -> dict[str, Any] | None:
         if not _is_enabled():
             return None
         is_maas = _is_tencent_maas(kwargs)
@@ -1749,13 +1889,13 @@ class TencentMaaSAdapter(CustomLogger):
     async def _run_pre_call_deployment_hook(
         self,
         kwargs: dict[str, Any],
-        call_type: Optional[CallTypes],
+        call_type: CallTypes | None,
         *,
         is_maas: bool,
         is_domestic: bool,
         is_sol: bool,
-    ) -> Optional[dict[str, Any]]:
-        est_input: Optional[int] = None
+    ) -> dict[str, Any] | None:
+        est_input: int | None = None
         if is_maas:
             est_input = await _async_check_input_token_limit(kwargs)
 
@@ -1765,7 +1905,8 @@ class TencentMaaSAdapter(CustomLogger):
         sanitize_outbound_tools = is_maas or is_domestic or (is_sol and is_anthropic_call)
         keep_web_search = _supports_anthropic_web_search(modified, call_type)
 
-        if is_maas:
+        adjust_limits = is_maas and not _has_thinking(modified)
+        if adjust_limits:
             cap = _max_completion_tokens_cap(modified)
             if _clamp_token_limits(modified, cap):
                 changed = True
@@ -1785,6 +1926,7 @@ class TencentMaaSAdapter(CustomLogger):
             )
             if headroom_clamped:
                 changed = True
+        if is_maas:
             if "messages" in modified and isinstance(modified["messages"], list):
                 orig_msgs = modified["messages"]
                 sanitized_msgs = sanitize_messages(orig_msgs)
@@ -1794,8 +1936,6 @@ class TencentMaaSAdapter(CustomLogger):
                     _inc_patch_event("tencent_maas_adapter", "sanitize_mutated")
                 else:
                     _inc_patch_event("tencent_maas_adapter", "sanitize_cow_hit")
-        else:
-            cap = 0
 
         if is_maas or is_domestic:
             if _strip_unsupported_params(modified, _DOMESTIC_UNSUPPORTED_PARAMS):
@@ -1821,11 +1961,11 @@ class TencentMaaSAdapter(CustomLogger):
                 opt_changed = True
             if is_sol and _normalize_basispoints_tool_choice(opt_copy):
                 opt_changed = True
-            if is_maas and _clamp_token_limits(opt_copy, cap):
+            if adjust_limits and _clamp_token_limits(opt_copy, cap):
                 opt_changed = True
-            if is_maas and _strip_oversized_openai_max_tokens(opt_copy, is_anthropic_call=is_anthropic_call):
+            if adjust_limits and _strip_oversized_openai_max_tokens(opt_copy, is_anthropic_call=is_anthropic_call):
                 opt_changed = True
-            if is_maas:
+            if adjust_limits:
                 opt_headroom_clamped, est_input = await _async_clamp_dynamic_output_headroom(
                     opt_copy, modified, precomputed_est_input=est_input
                 )

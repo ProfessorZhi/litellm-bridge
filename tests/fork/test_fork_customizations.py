@@ -2,7 +2,6 @@
 # Uses stdlib unittest so it runs both under pytest (CI) and directly inside
 # the slim Chainguard runtime image via `python3 -m unittest`.
 
-import inspect
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -16,6 +15,266 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     _common_key_generation_helper,
     _enforce_budget_delegation_ceiling,
 )
+
+
+class TestGatewayInterventions(unittest.IsolatedAsyncioTestCase):
+    async def _post(self, payload, auth=None):
+        import asyncio
+        import json
+
+        from litellm.proxy.fjd_model_router import FJDModelRouterMiddleware, ingress_info
+        from litellm.proxy.hooks.tencent_maas_adapter import TencentMaaSAdapter
+
+        raw = json.dumps(payload, ensure_ascii=False).encode()
+        result = {}
+        chunks = iter((raw[:12], raw[12:]))
+
+        async def receive():
+            chunk = next(chunks)
+            return {"type": "http.request", "body": chunk, "more_body": len(chunk) == 12}
+
+        async def app(scope, receive, send):
+            data = json.loads((await receive())["body"])
+            await asyncio.sleep(0)
+            self.assertEqual(ingress_info.get().body_bytes, len(raw))
+            result.update(await TencentMaaSAdapter().async_pre_call_hook(auth, None, data, "aresponses"))
+
+        scope = {
+            "type": "http", "method": "POST", "path": "/v1/responses",
+            "headers": [(b"content-length", b"1"), (b"x-fjd-public-model", b"deepseek-v4.1-flash")],
+        }
+        try:
+            await FJDModelRouterMiddleware(app=app)(scope, receive, AsyncMock())
+        finally:
+            self.assertIsNone(ingress_info.get())
+        return result
+
+    async def test_wire_bytes_override_image_estimates_and_client_headers(self):
+        import json
+
+        from litellm.proxy._types import ProxyException
+        from litellm.proxy.hooks.tencent_maas_adapter import _check_input_token_limit_fast
+
+        data = {"model": "deepseek-v4.1-flash", "input": "界" * 64}
+        size = len(json.dumps(data, ensure_ascii=False).encode())
+        with patch.dict("os.environ", {"TENCENT_MAAS_MAX_BODY_BYTES": str(size)}):
+            await self._post(data)
+            with self.assertRaisesRegex(ProxyException, "request body too large"):
+                await self._post({**data, "input": data["input"] + "界"})
+
+        image = {"type": "input_image", "image_url": "data:image/png;base64," + "A" * 16_000_000}
+        data["input"] = [{"role": "user", "content": [image]}]
+        with patch.dict("os.environ", {"TENCENT_MAAS_MAX_INPUT_TOKENS": "0"}):
+            with self.assertRaisesRegex(ProxyException, "request body too large"):
+                _check_input_token_limit_fast(data)
+            with self.assertRaisesRegex(ProxyException, "request body too large"):
+                await self._post(data)
+        image["image_url"] = "data:image/png;base64,AAAA"
+        with patch.dict("os.environ", {"TENCENT_MAAS_MAX_BODY_BYTES": "512"}):
+            await self._post(data)
+
+    async def test_inline_images_correct_only_verified_headers(self):
+        import base64
+
+        from litellm.proxy.hooks.tencent_maas_adapter import TencentMaaSAdapter
+
+        hook = TencentMaaSAdapter().async_pre_call_hook
+        png, jpeg, gif, webp = [
+            base64.b64encode(sig + b"\0" * 15).decode()
+            for sig in (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF89a", b"RIFF1234WEBP")
+        ]
+        untouched = ["https://images.invalid/p.png", "data:image/png;base64,!", "data:image/png;base64,AAAA"]
+        parts = [
+            {"type": "input_image", "image_url": "data:image/jpeg;base64," + png},
+            {"type": "input_image", "image_url": webp},
+            *({"type": "input_image", "image_url": val} for val in untouched),
+        ]
+        data = {"model": "deepseek-v4-pro-openai", "input": [{"role": "user", "content": parts}]}
+        await hook(None, None, data, "aresponses")
+        self.assertEqual([p["image_url"] for p in parts], [
+            "data:image/png;base64," + png, "data:image/webp;base64," + webp, *untouched
+        ])
+        source = {"type": "base64", "media_type": "image/png", "data": "data:image/png;base64," + gif}
+        image = {"url": "data:image/gif;base64," + jpeg, "detail": "high"}
+        content = [
+            {"type": "tool_result", "content": [{"type": "image", "source": source}]},
+            {"type": "image_url", "image_url": image},
+        ]
+        await hook(None, None, {"model": "deepseek-v4-flash-anthropic", "messages": [{"content": content}]}, "anthropic_messages")
+        self.assertEqual(source, {"type": "base64", "media_type": "image/gif", "data": gif})
+        self.assertEqual(image, {"url": "data:image/jpeg;base64," + jpeg, "detail": "high"})
+        large = "data:image/png;base64," + png + "A" * 4_000_000
+        part = {"type": "input_image", "image_url": large}
+        with patch.object(base64, "b64decode", wraps=base64.b64decode) as decode:
+            await hook(None, None, {"model": "deepseek-v4-flash-openai", "input": [part]}, "responses")
+            self.assertLessEqual(len(decode.call_args.args[0]), 16)
+        self.assertIs(part["image_url"], large)
+
+    async def test_public_responses_bridge_is_request_local_and_reauthorizes(self):
+        import asyncio
+        from unittest.mock import MagicMock
+
+        from litellm.proxy import proxy_server
+        from litellm.proxy._types import ProxyException
+
+        native, bridge = "deepseek-v4-flash-responses", "deepseek-v4-flash-openai"
+        router = MagicMock()
+        router.registry.return_value.names.return_value = {native, bridge}
+        auth = UserAPIKeyAuth(models=[native, bridge])
+        public = {"model": "deepseek-v4.1-flash", "tools": [{"type": "custom", "name": "edit"}]}
+        explicit = {**public, "model": native, "metadata": {"_fjd_public_model": public["model"]}}
+        with (
+            patch.object(proxy_server, "llm_router", router),
+            patch("litellm.proxy.auth.auth_checks.can_key_call_resolved_model", new_callable=AsyncMock) as check,
+        ):
+            fast, slow, error = await asyncio.gather(
+                self._post(public, auth), self._post({"input": "x" * 5000, **public}, auth),
+                self._post(explicit, auth), return_exceptions=True,
+            )
+            for result in (fast, slow):
+                self.assertEqual(result["model"], bridge)
+                self.assertEqual(result["tools"], public["tools"])
+            self.assertEqual(check.await_count, 2)
+            check.assert_awaited_with(model=bridge, llm_model_list=router.registry().all(), valid_token=auth, llm_router=router)
+            self.assertIsInstance(error, ProxyException)
+            self.assertEqual((error.code, error.param), ("400", "tools[0].type"))
+            self.assertEqual((await self._post({**public, "tools": [{"type": "function"}]}, auth))["model"], native)
+            for item, param in [
+                ({"role": "developer", "tools": [{}]}, "tools"),
+                ({"type": "reasoning", "encrypted_content": "opaque"}, "encrypted_content"),
+                ({"type": "compaction", "encrypted_content": "opaque"}, "encrypted_content"),
+                ({"type": "custom_tool_call_output", "output": "result"}, "type"),
+            ]:
+                data = {"model": public["model"], "input": [item]}
+                result = await self._post(data, auth)
+                self.assertEqual((result["model"], result["input"]), (bridge, [item]))
+                with self.assertRaises(ProxyException) as caught:
+                    await self._post({**data, "model": native}, auth)
+                self.assertEqual(caught.exception.param, f"input[0].{param}")
+            check.side_effect = HTTPException(status_code=403, detail="denied")
+            with self.assertRaises(HTTPException) as denied:
+                await self._post(public, UserAPIKeyAuth(models=[native]))
+            self.assertEqual(denied.exception.status_code, 403)
+            router.registry.return_value.names.return_value = {native}
+            with self.assertRaises(ProxyException):
+                await self._post(public, auth)
+
+    def test_responses_input_diagnostics_are_bounded_and_redacted(self):
+        from litellm.proxy.hooks.tencent_maas_adapter import _build_redacted_shape
+
+        item = {"role": "developer", "content": "private", "tools": [{"name": "private"}], "encrypted_content": "private"}
+        shape = _build_redacted_shape({"input": [item, {"type": "private", "role": "private"}] * 40}, "")
+        self.assertEqual((shape["input_count"], len(shape["input_shape"])), (80, 60))
+        self.assertEqual(shape["input_shape"][0]["tools_count"], 1)
+        self.assertTrue(shape["input_shape"][0]["has_encrypted_content"])
+        self.assertNotIn("private", str(shape))
+
+    async def test_physical_headroom_sync_async_and_implicit(self):
+        from litellm.proxy._types import ProxyException
+        from litellm.proxy.hooks.tencent_maas_adapter import (
+            _async_clamp_dynamic_output_headroom,
+            _clamp_dynamic_output_headroom,
+        )
+
+        for estimate, request, expected in (
+            (1_044_618, 4096, 3702), (1_046_272, 4096, 2048),
+            (1_046_818, 1024, 1024), (1_044_618, 3000, 3000), (1_038_000, 64000, 4096),
+        ):
+            for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+                sync = {key: request}
+                asynchronous = sync.copy()
+                changed = _clamp_dynamic_output_headroom(sync, sync, precomputed_est_input=estimate)
+                self.assertEqual(changed, expected != request)
+                self.assertEqual(await _async_clamp_dynamic_output_headroom(
+                    asynchronous, asynchronous, precomputed_est_input=estimate
+                ), (changed, estimate))
+                self.assertEqual(sync, {key: expected})
+                self.assertEqual(asynchronous, sync)
+        for estimate in (1_046_273, 1_046_544, 1_046_818):
+            data = {"max_tokens": 4096}
+            with self.assertRaisesRegex(ProxyException, "compact") as error:
+                _clamp_dynamic_output_headroom(data, data, precomputed_est_input=estimate)
+            self.assertEqual(error.exception.to_dict()["code"], "context_length_exceeded")
+            with self.assertRaisesRegex(ProxyException, "2048"):
+                await _async_clamp_dynamic_output_headroom(data, data, precomputed_est_input=estimate)
+            self.assertEqual(data["max_tokens"], 4096)
+        with patch.dict("os.environ", {"TENCENT_MAAS_IMPLICIT_MAX_OUTPUT_TOKENS": "384000"}):
+            data = {"input": "text"}
+            self.assertTrue(_clamp_dynamic_output_headroom(data, data, precomputed_est_input=1_044_618, allow_implicit=True))
+            self.assertEqual(data["max_output_tokens"], 3702)
+
+    async def test_thinking_preserves_root_and_optional_output_limits(self):
+        from litellm.proxy.hooks.tencent_maas_adapter import TencentMaaSAdapter, _async_clamp_dynamic_output_headroom
+
+        for nested in (True, False):
+            data = {"max_tokens": 384000, "optional_params": {"max_output_tokens": 64000}}
+            thinking = {"type": "enabled", "budget_tokens": 31999}
+            (data["optional_params"] if nested else data)["thinking"] = thinking
+            with patch.dict("os.environ", {"TENCENT_MAAS_MAX_COMPLETION_TOKENS": "1024"}):
+                result = await TencentMaaSAdapter()._run_pre_call_deployment_hook(
+                    data, None, is_maas=True, is_domestic=True, is_sol=False
+                ) or data
+            self.assertEqual(result["max_tokens"], 384000)
+            self.assertEqual(result["optional_params"]["max_output_tokens"], 64000)
+            self.assertEqual((result["optional_params"] if nested else result)["thinking"]["budget_tokens"], 31999)
+            self.assertEqual(await _async_clamp_dynamic_output_headroom(
+                data["optional_params"], data, precomputed_est_input=1_046_818
+            ), (False, 1_046_818))
+
+    async def test_gateway_input_limit_is_distinct_from_total_window(self):
+        from litellm.proxy._types import ProxyException
+        from litellm.proxy.hooks import tencent_maas_adapter as adapter
+
+        with (
+            patch.dict("os.environ", {"TENCENT_MAAS_MAX_INPUT_TOKENS": "1040000", "TENCENT_MAAS_CONTEXT_WINDOW": "1048576"}),
+            patch.object(adapter, "_estimate_input_tokens", return_value=1_041_033),
+        ):
+            with self.assertRaises(ProxyException) as error:
+                await adapter._async_check_input_token_limit({"input": "x" * 2_500_000})
+            for value in ("1040000", "1048576", "1041033"):
+                self.assertIn(value, error.exception.message)
+
+    async def test_deployment_clamps_only_after_the_configured_input_gate(self):
+        from litellm.proxy.hooks import tencent_maas_adapter as adapter
+
+        data = {"messages": [{"role": "user", "content": "x" * 2_500_000}], "max_tokens": 4096}
+        with (
+            patch.dict("os.environ", {"TENCENT_MAAS_MAX_INPUT_TOKENS": "1048576"}),
+            patch.object(adapter, "_estimate_input_tokens", return_value=1_044_618),
+        ):
+            result = await adapter.TencentMaaSAdapter()._run_pre_call_deployment_hook(
+                data, "anthropic_messages", is_maas=True, is_domestic=True, is_sol=False
+            )
+        self.assertEqual(result["max_tokens"], 3702)
+        self.assertEqual(data["max_tokens"], 4096)
+
+    def test_model_block_403_retains_permission_error_and_exposes_migration(self):
+        from unittest.mock import MagicMock
+
+        import litellm
+        from litellm.proxy.common_request_processing import _relayed_failure_headers, proxy_exception_from_route_error
+        from litellm.proxy.route_llm_request import _raise_if_model_fully_blocked
+
+        router = MagicMock(spec=litellm.Router)
+        router.health.return_value.all_blocked.return_value = True
+        with self.assertRaises(litellm.PermissionDeniedError) as blocked:
+            _raise_if_model_fully_blocked(router, "glm-5.2", "team")
+        exc = blocked.exception
+        router.registry.return_value.deployments.assert_called_once_with(model_name="glm-5.2", team_id="team")
+        self.assertEqual(exc.status_code, 403)
+        self.assertEqual(exc.body["error"], {"code": "model_blocked", "retryable": False, "models": "/v1/models"})
+        headers = _relayed_failure_headers(exc)
+        self.assertEqual(headers["x-litellm-error-code"], "model_blocked")
+        self.assertEqual(headers["retryable"], "false")
+        self.assertEqual(headers["x-should-retry"], "false")
+        self.assertIn("/v1/models", headers["link"])
+        self.assertIn("/v1/models", headers["x-litellm-error-hint"])
+        self.assertEqual(proxy_exception_from_route_error(exc).to_dict(), {
+            "message": "litellm.PermissionDeniedError: Model is blocked",
+            "type": "permission_error", "param": None, "code": "403",
+        })
+        router.health.return_value.all_blocked.return_value = False
+        _raise_if_model_fully_blocked(router, "glm-5.2", "team")
 
 
 class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
@@ -74,7 +333,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
     # 2. Feishu SSO & Login UI + uncapped user/team hierarchy
     def test_feishu_sso_login_page_and_error_rendering(self) -> None:
         from litellm.proxy.common_utils.html_forms.ui_login import build_ui_login_form
-        import litellm.proxy.management_endpoints.ui_sso as ui_sso
+        from litellm.proxy.management_endpoints import ui_sso
 
         html_out = build_ui_login_form(
             base_url="https://gw.example.com",
@@ -304,6 +563,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
     # 10. Auto-route DeepSeek -openai aliases to responses pool only on /v1/responses
     def test_responses_openai_alias_auto_routing(self) -> None:
         from types import SimpleNamespace
+
         from litellm.proxy import proxy_server
         from litellm.proxy.hooks.tencent_maas_adapter import _rewrite_responses_openai_alias
 
@@ -433,7 +693,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_strip_oversized_openai_max_tokens(anth_384k, is_anthropic_call=True))
         self.assertEqual(anth_384k["max_tokens"], 384000)
 
-        # Very large prompt respects minimum output floor (4096) and keeps thinking.budget_tokens < max_tokens
+        # A thinking request must preserve the entire output and reasoning budget.
         huge_req = {
             "model": "deepseek-v4-flash-anthropic",
             "max_tokens": 64000,
@@ -441,9 +701,9 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             "messages": [{"role": "user", "content": long_text}],
         }
         with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_038_000):
-            self.assertTrue(_clamp_dynamic_output_headroom(huge_req, huge_req))
-        self.assertEqual(huge_req["max_tokens"], 4096)
-        self.assertEqual(huge_req["thinking"]["budget_tokens"], 3072)
+            self.assertFalse(_clamp_dynamic_output_headroom(huge_req, huge_req))
+        self.assertEqual(huge_req["max_tokens"], 64000)
+        self.assertEqual(huge_req["thinking"]["budget_tokens"], 31999)
 
     # 12. Input estimator accounts for Anthropic system/tools overhead and fast-fail emits prompt-is-too-long
     def test_input_estimator_includes_system_and_tools_and_prompt_too_long_error(self) -> None:
@@ -572,6 +832,7 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
     # 14. 3-tier DeepSeek tokenizer guard: fast-skip, fast-reject DoS shield, deduped off-loop boundary, 400001 fallback
     async def test_deepseek_tokenizer_3tier_guard_and_400001_fallback(self) -> None:
         from unittest.mock import MagicMock
+
         from litellm.proxy._types import ProxyException
         from litellm.proxy.hooks.tencent_maas_adapter import (
             _RECENT_TOKEN_ESTS,
