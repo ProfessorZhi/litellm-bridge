@@ -964,11 +964,11 @@ def _check_input_token_limit_fast(kwargs: Mapping[str, Any]) -> tuple[int, int] 
     except ValueError:
         max_input = 1040000
     # Keep the wire-size guard independent of tokenizer settings and image token weights.
-    max_bytes_raw = os.getenv("TENCENT_MAAS_MAX_BODY_BYTES", "12000000").strip()
+    max_bytes_raw = os.getenv("TENCENT_MAAS_MAX_BODY_BYTES", "50000000").strip()
     try:
         max_body_bytes = int(max_bytes_raw)
     except ValueError:
-        max_body_bytes = 12_000_000
+        max_body_bytes = 50_000_000
     if max_body_bytes > 0:
         info = ingress_info.get()
         # Outside ASGI, inline Base64 lengths alone give a conservative byte lower bound.
