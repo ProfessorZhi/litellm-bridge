@@ -1,0 +1,192 @@
+[
+  {
+    "call_type": "anthropic_messages",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400",
+    "cnt_7d": 99,
+    "min_in": 970064,
+    "max_in": 1016179,
+    "last_cst": "12-31 16:32",
+    "sample_msg": "litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"400001\",\"message\":\"Input tokens (1043563) plus max_tokens (32000) total 1075563, which exceeds the model context limit 1048576. Please shorten the input messages or reduce max_tokens.\",\"message_zh\":\"输入 token（1043563）加上 max_tokens（32000）合计 1075563，超出模"
+  },
+  {
+    "call_type": "anthropic_messages",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400",
+    "cnt_7d": 76,
+    "min_in": 5449,
+    "max_in": 580237,
+    "last_cst": "12-31 16:46",
+    "sample_msg": "litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"400001\",\"message\":\"The request is invalid: prefill error body unavailable (incomplete or limit exceeded). Please check the request body.\",\"message_zh\":\"请求无效：prefill 错误体不可用（不完整或超限），请检查请求体。\",\"reqid\":\"ff6edf88-8654-463a-9c43-04c4096b025a\"}}\n\n\nLiteLLM: m"
+  },
+  {
+    "call_type": "anthropic_messages",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400",
+    "cnt_7d": 46,
+    "min_in": 17,
+    "max_in": 579098,
+    "last_cst": "12-31 16:46",
+    "sample_msg": "litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"400001\",\"message\":\"The request is invalid: request parameters are malformed. Please check the request body.\",\"message_zh\":\"请求无效：请求参数格式错误。请检查请求体。\",\"reqid\":\"fc642f46-5bd4-4fa0-b7fc-acbaafafafcb\"}}\n\n\nLiteLLM: model group 'deepseek-v4-pro-anthropic' fail"
+  },
+  {
+    "call_type": "aresponses",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 27,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-30 18:00",
+    "sample_msg": "litellm.BadRequestError: DeepseekException - Input tokens (961782) plus max_tokens (140631) total 1102413, which exceeds the model context limit 1048576. Please shorten the input messages or reduce max_tokens.\n\nLiteLLM: model group 'deepseek-v4-pro-openai' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "acompletion",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 16,
+    "min_in": 190,
+    "max_in": 9781,
+    "last_cst": "12-30 18:03",
+    "sample_msg": "litellm.BadRequestError: DeepseekException - The request is invalid: the request was rejected by an internal MaaS component. Please check the request body, required fields, and request format.\n\nLiteLLM: model group 'deepseek-v4-flash-openai' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "acompletion",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 14,
+    "min_in": 647424,
+    "max_in": 1232953,
+    "last_cst": "12-31 16:37",
+    "sample_msg": "litellm.BadRequestError: DeepseekException - Input tokens (774668) plus max_tokens (324983) total 1099651, which exceeds the model context limit 1048576. Please shorten the input messages or reduce max_tokens.\n\nLiteLLM: model group 'deepseek-v4-flash-vision-openai' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "anthropic_messages",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400",
+    "cnt_7d": 12,
+    "min_in": 1027137,
+    "max_in": 1041822,
+    "last_cst": "12-31 13:31",
+    "sample_msg": "litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"400001\",\"message\":\"Input tokens (1048080) plus max_tokens (4096) total 1052176, which exceeds the model context limit 1048576. Please shorten the input messages or reduce max_tokens.\",\"message_zh\":\"输入 token（1048080）加上 max_tokens（4096）合计 1052176，超出模型上"
+  },
+  {
+    "call_type": "aresponses",
+    "model": "openai/deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 11,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-31 11:52",
+    "sample_msg": "litellm.BadRequestError: OpenAIException - The request is invalid: the request was rejected by an internal MaaS component. Please check the request body, required fields, and request format.\n\nLiteLLM: model group 'deepseek-v4-flash-responses' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "anthropic_messages",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400",
+    "cnt_7d": 8,
+    "min_in": 1050345,
+    "max_in": 1190965,
+    "last_cst": "12-30 20:40",
+    "sample_msg": "litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"400001\",\"message\":\"Input tokens (1200419) exceed the model context limit 1048576. Please shorten the input.\",\"message_zh\":\"输入 token（1200419）超出模型上下文上限 1048576，请缩短输入。\",\"reqid\":\"aa902fdf-5c92-4d05-9181-ca72a4b163f6\"}}\n\n\nLiteLLM: model group 'deepseek-v4"
+  },
+  {
+    "call_type": "aresponses",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 5,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-29 18:11",
+    "sample_msg": "litellm.BadRequestError: DeepseekException - Input tokens (1112615) exceed the model context limit 1048576. Please shorten the input.\n\nLiteLLM: model group 'deepseek-v4-pro-openai' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "aresponses",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 3,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-27 10:00",
+    "sample_msg": "litellm.BadRequestError: DeepseekException - The request is invalid: the function.arguments of an assistant tool call is not valid JSON. Please ensure tool call arguments are valid JSON strings.\n\nLiteLLM: model group 'deepseek-v4-pro-openai' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "anthropic_messages",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400",
+    "cnt_7d": 2,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-24 18:03",
+    "sample_msg": "litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"400001\",\"message\":\"The request is invalid: invalid anthropic message content format. Please check the request body, required fields, and request format.\",\"message_zh\":\"请求不合法：invalid anthropic message content format，请检查请求体、必填字段及请求格式是否正确。\",\"reqid\":\"c79"
+  },
+  {
+    "call_type": "aresponses",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 2,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-28 15:17",
+    "sample_msg": "litellm.BadRequestError: DeepseekException - The request is invalid: request parameters are malformed. Please check the request body.\n\nLiteLLM: model group 'deepseek-v4-flash-openai' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "aresponses",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400",
+    "cnt_7d": 2,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-28 17:25",
+    "sample_msg": "litellm.BadRequestError: AnthropicException - b'{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"400001\",\"message\":\"Input tokens (665001) plus max_tokens (384000) total 1049001, which exceeds the model context limit 1048576. Please shorten the input messages or reduce max_tokens.\",\"message_zh\":\"\\xe8\\xbe\\x93\\xe5\\x85\\xa5 token\\xef\\xbc\\x88665001\\"
+  },
+  {
+    "call_type": "aresponses",
+    "model": "openai/deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 1,
+    "min_in": 12,
+    "max_in": 12,
+    "last_cst": "12-30 18:46",
+    "sample_msg": "litellm.BadRequestError: OpenAIException - The request parameter previous_response_id is not supported: responses are stateless and cannot be chained.\n\nLiteLLM: model group 'deepseek-v4-flash-responses' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "acompletion",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 1,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-24 19:38",
+    "sample_msg": "litellm.BadRequestError: DeepseekException - The request is invalid: prefill error body unavailable (incomplete or limit exceeded). Please check the request body.\n\nLiteLLM: model group 'deepseek-v4-flash-vision-openai' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "aresponses",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 1,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-24 18:04",
+    "sample_msg": "litellm.BadRequestError: DeepseekException - The request is invalid: prefill error body unavailable (incomplete or limit exceeded). Please check the request body.\n\nLiteLLM: model group 'deepseek-v4-flash-openai' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "aresponses",
+    "model": "openai/deepseek-v4.1-flash-1214",
+    "err_code": "400001",
+    "cnt_7d": 1,
+    "min_in": 0,
+    "max_in": 0,
+    "last_cst": "12-29 18:44",
+    "sample_msg": "litellm.BadRequestError: OpenAIException - Input tokens (690593) plus max_tokens (383595) total 1074188, which exceeds the model context limit 1048576. Please shorten the input messages or reduce max_tokens.\n\nLiteLLM: model group 'deepseek-v4-flash-responses' failed with the error above. No fallback was attempted."
+  },
+  {
+    "call_type": "acompletion",
+    "model": "deepseek-v4.1-flash-1214",
+    "err_code": "400",
+    "cnt_7d": 1,
+    "min_in": 12354,
+    "max_in": 12354,
+    "last_cst": "12-31 13:28",
+    "sample_msg": "litellm.BadRequestError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"400001\",\"message\":\"The request is invalid: the request was rejected by an internal MaaS component. Please check the request body, required fields, and request format.\",\"message_zh\":\"请求不合法：the request was rejected by an internal MaaS component，请检查请求体、"
+  }
+]

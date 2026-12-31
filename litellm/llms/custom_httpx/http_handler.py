@@ -1294,6 +1294,49 @@ class AsyncHTTPHandler:
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
+            # Tencent MaaS reports exact context arithmetic in a 400001 body.
+            # Repair once below provider callbacks so router retry/cooldown and
+            # spend logging see one logical request.  Streaming errors have no
+            # client-visible bytes because status validation happens first.
+            if "tencentmaas.com" in str(url).lower():
+                try:
+                    body = await _safe_aread_response(e.response)
+                    from litellm.proxy.hooks.tencent_maas_adapter import (
+                        _repair_400001_json_payload,
+                    )
+
+                    repaired = _repair_400001_json_payload(
+                        json_body=json,
+                        data_body=request_data,
+                        content_body=request_content,
+                        error=body,
+                    )
+                    if repaired is not None:
+                        repaired_json, repaired_data, repaired_content = repaired
+                        await e.response.aclose()
+                        retry_req: Final = _build_request(
+                            self.client,
+                            "POST",
+                            url,
+                            data=repaired_data,
+                            json=repaired_json,
+                            params=params,
+                            headers=headers,
+                            timeout=timeout,
+                            files=files,
+                            content=repaired_content,
+                        )
+                        retry_response: Final = await self.client.send(
+                            retry_req, stream=stream, follow_redirects=_follow_redirects
+                        )
+                        if stream:
+                            anchor_handler_to(retry_response, self)
+                        retry_response.raise_for_status()
+                        return retry_response
+                except httpx.HTTPStatusError as retry_error:
+                    await _raise_masked_async_error(retry_error, stream)
+                except Exception:
+                    pass
             await _raise_masked_async_error(e, stream)
         except Exception as e:
             raise e

@@ -274,13 +274,29 @@ def anthropic_messages_handler(
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
     call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
-    return await _ADISPATCH.arun(
-        call_args,
-        call_kwargs,
-        python=_python_anthropic_messages,
-        binding=NATIVE_AMESSAGES,
-        native=native_acall_hook,
-    )
+    try:
+        return await _ADISPATCH.arun(
+            call_args,
+            call_kwargs,
+            python=_python_anthropic_messages,
+            binding=NATIVE_AMESSAGES,
+            native=native_acall_hook,
+        )
+    except Exception as error:
+        api_base = str(call_kwargs.get("api_base") or "").lower()
+        if "tencentmaas.com" in api_base:
+            from litellm.proxy.hooks.tencent_maas_adapter import _repair_400001_max_tokens
+
+            repaired = dict(call_kwargs)
+            if _repair_400001_max_tokens(repaired, str(error)) is not None:
+                return await _ADISPATCH.arun(
+                    call_args,
+                    repaired,
+                    python=_python_anthropic_messages,
+                    binding=NATIVE_AMESSAGES,
+                    native=native_acall_hook,
+                )
+        raise
 
 
 anthropic_messages_handler.__doc__ = _PYTHON_MESSAGES.__doc__

@@ -64,7 +64,7 @@ class TestGatewayInterventions(unittest.IsolatedAsyncioTestCase):
 
         image = {"type": "input_image", "image_url": "data:image/png;base64," + "A" * 16_000_000}
         data["input"] = [{"role": "user", "content": [image]}]
-        with patch.dict("os.environ", {"TENCENT_MAAS_MAX_INPUT_TOKENS": "0"}):
+        with patch.dict("os.environ", {"TENCENT_MAAS_MAX_INPUT_TOKENS": "0", "TENCENT_MAAS_MAX_BODY_BYTES": "12000000"}):
             with self.assertRaisesRegex(ProxyException, "request body too large"):
                 _check_input_token_limit_fast(data)
             with self.assertRaisesRegex(ProxyException, "request body too large"):
@@ -226,7 +226,7 @@ class TestGatewayInterventions(unittest.IsolatedAsyncioTestCase):
         from litellm.proxy.hooks import tencent_maas_adapter as adapter
 
         with (
-            patch.dict("os.environ", {"TENCENT_MAAS_MAX_INPUT_TOKENS": "1040000", "TENCENT_MAAS_CONTEXT_WINDOW": "1048576"}),
+            patch.dict("os.environ", {"TENCENT_MAAS_USE_LOCAL_TOKENIZER": "true", "TENCENT_MAAS_MAX_INPUT_TOKENS": "1040000", "TENCENT_MAAS_CONTEXT_WINDOW": "1048576"}),
             patch.object(adapter, "_estimate_input_tokens", return_value=1_041_033),
         ):
             with self.assertRaises(ProxyException) as error:
@@ -239,7 +239,7 @@ class TestGatewayInterventions(unittest.IsolatedAsyncioTestCase):
 
         data = {"messages": [{"role": "user", "content": "x" * 2_500_000}], "max_tokens": 4096}
         with (
-            patch.dict("os.environ", {"TENCENT_MAAS_MAX_INPUT_TOKENS": "1048576"}),
+            patch.dict("os.environ", {"TENCENT_MAAS_USE_LOCAL_TOKENIZER": "true", "TENCENT_MAAS_MAX_INPUT_TOKENS": "1048576"}),
             patch.object(adapter, "_estimate_input_tokens", return_value=1_044_618),
         ):
             result = await adapter.TencentMaaSAdapter()._run_pre_call_deployment_hook(
@@ -247,6 +247,121 @@ class TestGatewayInterventions(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(result["max_tokens"], 3702)
         self.assertEqual(data["max_tokens"], 4096)
+
+    def test_tencent_400001_exact_repair_replays_all_protocol_shapes(self):
+        import json
+        import os
+
+        from litellm.proxy.hooks import tencent_maas_adapter as adapter
+
+        fixture = Path(__file__).resolve().parent / "fixtures" / "hist_7d_tencent_400001_patterns.json"
+        self.assertTrue(fixture.is_file(), fixture)
+        patterns = json.loads(fixture.read_text(encoding="utf-8"))
+        self.assertEqual(len(patterns), 19)
+        for pattern in patterns:
+            sample = pattern["sample_msg"]
+            parsed = adapter._parse_400001_context_error(sample)
+            if "plus max_tokens" in sample:
+                self.assertIsNotNone(parsed, pattern["call_type"])
+            else:
+                self.assertIsNone(parsed, pattern["call_type"])
+
+        cases = (
+            (774668, 324983, 1048576),
+            (961782, 140631, 1048576),
+            (690593, 383595, 1048576),
+            (1017517, 32000, 1048576),
+        )
+        for input_tokens, old_output, limit in cases[:3]:
+            request = {"max_tokens": old_output}
+            error = (
+                f"Input tokens ({input_tokens}) plus max_tokens ({old_output}) total "
+                f"{input_tokens + old_output}, which exceeds the model context limit {limit}"
+            )
+            self.assertEqual(
+                adapter._repair_400001_max_tokens(request, error), limit - input_tokens - 256
+            )
+            self.assertEqual(request["max_tokens"], limit - input_tokens - 256)
+            self.assertNotIn("_tencent_maas_400001_repaired", request)
+            self.assertIsNone(adapter._repair_400001_max_tokens(request, error, already_repaired=True))
+
+        # HTTP boundary JSON payload helper: supports both json=dict and data=str/bytes with zero private keys
+        repaired_dict_tuple = adapter._repair_400001_json_payload(
+            json_body={"model": "deepseek-v4.1-flash-1214", "max_tokens": 324983},
+            data_body=None,
+            content_body=None,
+            error="Input tokens (774668) plus max_tokens (324983) total 1099651, which exceeds the model context limit 1048576",
+        )
+        self.assertIsNotNone(repaired_dict_tuple)
+        assert repaired_dict_tuple is not None
+        self.assertEqual(repaired_dict_tuple[0], {"model": "deepseek-v4.1-flash-1214", "max_tokens": 273652})
+
+        repaired_str_tuple = adapter._repair_400001_json_payload(
+            json_body=None,
+            data_body=json.dumps({"model": "deepseek-v4.1-flash-1214", "max_tokens": 140631}),
+            content_body=None,
+            error="Input tokens (961782) plus max_tokens (140631) total 1102413, which exceeds the model context limit 1048576",
+        )
+        self.assertIsNotNone(repaired_str_tuple)
+        assert repaired_str_tuple is not None
+        self.assertEqual(json.loads(repaired_str_tuple[1]), {"model": "deepseek-v4.1-flash-1214", "max_tokens": 86538})
+
+        # 16 MB Base64 image must NOT trip the 4.5M text-char fast-reject under the 50 MB wire guard
+        big_vision_req = {
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 16_000_000}}]}],
+        }
+        with patch.dict(os.environ, {"TENCENT_MAAS_MAX_BODY_BYTES": "50000000"}, clear=False):
+            self.assertIsNone(adapter._check_input_token_limit_fast(big_vision_req))
+
+        thinking_request = {"max_tokens": 32000, "thinking": {"type": "enabled", "budget_tokens": 32000}}
+        thinking_error = (
+            "Input tokens (1017517) plus max_tokens (32000) total 1049517, "
+            "which exceeds the model context limit 1048576"
+        )
+        self.assertIsNone(adapter._repair_400001_max_tokens(thinking_request, thinking_error))
+        self.assertEqual(thinking_request["max_tokens"], 32000)
+
+        for input_tokens in (1046544, 1112615):
+            request = {"max_tokens": 32000}
+            error = (
+                f"Input tokens ({input_tokens}) plus max_tokens (32000) total {input_tokens + 32000}, "
+                "which exceeds the model context limit 1048576"
+            )
+            self.assertIsNone(adapter._repair_400001_max_tokens(request, error))
+
+        self.assertIsNone(
+            adapter._repair_400001_max_tokens(
+                {"max_tokens": 32000}, "400001 internal MaaS component request malformed"
+            )
+        )
+        self.assertEqual(
+            adapter._parse_400001_context_error(
+                b'{"message":"Input tokens (665001) plus max_tokens (384000) total 1049001, which exceeds the model context limit 1048576"}'
+            ),
+            (665001, 384000, 1049001, 1048576),
+        )
+
+        with patch.dict(os.environ, {"TENCENT_MAAS_USE_LOCAL_TOKENIZER": "false"}, clear=False):
+            with patch.object(adapter, "_get_deepseek_tokenizer") as get_tokenizer:
+                self.assertEqual(adapter._estimate_input_tokens({"input": "hello"}, 5), 1)
+                get_tokenizer.assert_not_called()
+
+    async def test_tencent_anthropic_params_drop_only_malformed_fields(self):
+        from litellm.proxy.hooks.tencent_maas_adapter import TencentMaaSAdapter
+
+        request = {
+            "model": "deepseek-v4-pro-anthropic",
+            "api_base": "https://tokenhub.tencentmaas.com/v1",
+            "messages": [{"role": "user", "content": "hello"}],
+            "output_config": {"effort": "high"},
+            "tools": [{"type": None, "name": None}, {"type": "function", "function": {"name": "ok"}}],
+        }
+        result = await TencentMaaSAdapter()._run_pre_call_deployment_hook(
+            request, "anthropic_messages", is_maas=True, is_domestic=True, is_sol=False
+        )
+        self.assertNotIn("output_config", result)
+        self.assertEqual(len(result["tools"]), 1)
+        self.assertEqual(result["tools"][0]["type"], "function")
 
     def test_model_block_403_retains_permission_error_and_exposes_migration(self):
         from unittest.mock import MagicMock
@@ -722,8 +837,10 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         }
         chars = _estimate_request_chars(req)
         self.assertGreaterEqual(chars, 90_000)
-        with patch("litellm.proxy.hooks.tencent_maas_adapter._get_deepseek_tokenizer", return_value=None), patch(
-            "litellm.token_counter", return_value=100
+        with (
+            patch.dict("os.environ", {"TENCENT_MAAS_USE_LOCAL_TOKENIZER": "true"}, clear=False),
+            patch("litellm.proxy.hooks.tencent_maas_adapter._get_deepseek_tokenizer", return_value=None),
+            patch("litellm.token_counter", return_value=100),
         ):
             est = _estimate_input_tokens(req, chars)
         self.assertGreaterEqual(est, 30_100)
@@ -786,7 +903,10 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
             "model": "deepseek-v4-flash-anthropic",
             "messages": [{"role": "user", "content": "x" * 2_500_000}],
         }
-        with patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_041_000):
+        with (
+            patch.dict("os.environ", {"TENCENT_MAAS_USE_LOCAL_TOKENIZER": "true"}, clear=False),
+            patch("litellm.proxy.hooks.tencent_maas_adapter._estimate_input_tokens", return_value=1_041_000),
+        ):
             with self.assertRaises(ProxyException) as ctx:
                 _check_input_token_limit(oversized)
         self.assertIn("prompt is too long", str(ctx.exception.message).lower())
@@ -1198,7 +1318,10 @@ class TestForkCustomizations(unittest.IsolatedAsyncioTestCase):
         base_msgs = [{"role": "user", "content": f"msg-{i}-" + ("a" * 20_000)} for i in range(6)]
         req1 = {"model": "deepseek-v4-flash-anthropic", "messages": base_msgs}
 
-        with patch.object(tma, "_get_deepseek_tokenizer", return_value=fake_tok):
+        with (
+            patch.dict(os.environ, {"TENCENT_MAAS_USE_LOCAL_TOKENIZER": "true"}, clear=False),
+            patch.object(tma, "_get_deepseek_tokenizer", return_value=fake_tok),
+        ):
             # Turn 1 (exact path, safe_threshold=None): chunks split to <=16KB and batched <=4
             est1 = tma._estimate_input_tokens(req1, chars=120_000)
             self.assertGreater(est1, 25_000)

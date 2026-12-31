@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -146,7 +147,12 @@ def _chunk_cache_get(key: tuple[int, bytes]) -> int | None:
 
 
 def _is_tokenizer_enabled() -> bool:
-    return os.getenv("TENCENT_MAAS_TOKENIZER_ENABLED", "true").strip().lower() not in (
+    # The local BPE path is an emergency diagnostic fallback only.  The normal
+    # production path uses O(n) guards plus provider-reported exact headroom.
+    raw = os.getenv("TENCENT_MAAS_USE_LOCAL_TOKENIZER", "false")
+    if "TENCENT_MAAS_USE_LOCAL_TOKENIZER" not in os.environ:
+        raw = os.getenv("TENCENT_MAAS_TOKENIZER_ENABLED", "false")
+    return raw.strip().lower() not in (
         "0",
         "false",
         "no",
@@ -742,6 +748,13 @@ def _apply_headroom_limit(
             "Automatic shortening requires at least 2048 tokens. Please compact the conversation."
         )
     if not params.implicit:
+        # When a client passes an explicit huge max_tokens (e.g. 384k) on a vision
+        # request, cap the clamped ceiling so vision token underestimation cannot leave
+        # a cliff-edge max_tokens like 324,983.
+        if params.requested > 131_072 and any(True for _ in _image_fields(root_kwargs)):
+            inject_cap = _implicit_inject_cap()
+            if inject_cap > 0:
+                available = min(available, inject_cap)
         return _clamp_token_limits(container, available)
     # Upstream Tencent MaaS defaults omitted max_tokens to 384,000; inject a safe
     # bounded output limit (capped at TENCENT_MAAS_IMPLICIT_INJECT_CAP, default 65536)
@@ -824,6 +837,9 @@ def _estimate_value_chars(val: Any, depth: int = 0) -> int:
         return total
     if isinstance(val, dict):
         if val.get("type") in _IMAGE_BLOCK_TYPES:
+            # Keep image text-char estimate fixed at _IMAGE_BLOCK_EST_CHARS so raw
+            # Base64 bytes (e.g. 14–34 MB) never trip the 4.5M text-char DoS shield;
+            # wire size is guarded separately by TENCENT_MAAS_MAX_BODY_BYTES (50 MB).
             return _IMAGE_BLOCK_EST_CHARS
         total = 0
         for key in (
@@ -859,6 +875,100 @@ def _estimate_messages_chars(messages: Any) -> int:
     if not isinstance(messages, list):
         return 0
     return _estimate_value_chars(messages, depth=0)
+
+
+_400001_CONTEXT_RE = re.compile(
+    r"Input\s+tokens\s*\(\s*(?P<input>\d+)\s*\)\s*"
+    r"plus\s+max_tokens\s*\(\s*(?P<output>\d+)\s*\)\s*"
+    r"total\s+(?P<total>\d+)\s*,?\s*which\s+exceeds\s+"
+    r"the\s+model\s+context\s+limit\s+(?P<limit>\d+)",
+    re.IGNORECASE,
+)
+
+
+def _parse_400001_context_error(error: Any) -> tuple[int, int, int, int] | None:
+    """Extract Tencent's exact context arithmetic from exception/JSON/bytes wrappers."""
+    raw = error if isinstance(error, str) else repr(error)
+    if isinstance(error, (bytes, bytearray)):
+        raw = bytes(error).decode("utf-8", "ignore")
+    match = _400001_CONTEXT_RE.search(raw)
+    if match is None:
+        return None
+    return tuple(int(match.group(name)) for name in ("input", "output", "total", "limit"))  # type: ignore[return-value]
+
+
+def _has_thinking_anywhere(request: Mapping[str, Any]) -> bool:
+    if _has_thinking(request):
+        return True
+    optional = request.get("optional_params")
+    return isinstance(optional, Mapping) and _has_thinking(optional)
+
+
+def _repair_400001_max_tokens(
+    request: dict[str, Any], error: Any, *, already_repaired: bool = False
+) -> int | None:
+    """Rewrite one request in place for a single exact provider-headroom retry.
+
+    Never injects private keys into ``request`` (the dict is serialized directly
+    to Tencent MaaS).  The caller at the HTTP/dispatch boundary owns the
+    at-most-once retry guard via ``already_repaired`` / single-catch control flow.
+    """
+    if already_repaired or _has_thinking_anywhere(request):
+        return None
+    parsed = _parse_400001_context_error(error)
+    if parsed is None:
+        return None
+    input_tokens, _old_output, _total, limit = parsed
+    available = limit - input_tokens - 256
+    if available < 2048:
+        return None
+    changed = False
+    for container in (request, request.get("optional_params")):
+        if not isinstance(container, dict):
+            continue
+        for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+            value = container.get(key)
+            if isinstance(value, int) and value > available:
+                container[key] = available
+                changed = True
+    if not changed:
+        target = "max_output_tokens" if "input" in request and "messages" not in request else "max_tokens"
+        request[target] = available
+        changed = True
+    return available if changed else None
+
+
+def _repair_400001_json_payload(
+    *,
+    json_body: Any,
+    data_body: Any,
+    content_body: Any,
+    error: Any,
+) -> tuple[Any, Any, Any] | None:
+    """Return a clean (json, data, content) tuple for a single Tencent 400001 retry."""
+    if isinstance(json_body, dict):
+        repaired = dict(json_body)
+        if _repair_400001_max_tokens(repaired, error) is not None:
+            return repaired, data_body, content_body
+        return None
+    for slot, raw in (("data", data_body), ("content", content_body)):
+        if not isinstance(raw, (str, bytes, bytearray)):
+            continue
+        try:
+            text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+            parsed = json.loads(text)
+        except Exception:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if _repair_400001_max_tokens(parsed, error) is None:
+            continue
+        encoded = json.dumps(parsed, ensure_ascii=False)
+        out: Any = encoded.encode("utf-8") if isinstance(raw, (bytes, bytearray)) else encoded
+        if slot == "data":
+            return json_body, out, content_body
+        return json_body, data_body, out
+    return None
 
 
 def _make_context_length_exceeded_exception(message: str, *, input_limit: int | None = None) -> Any:
@@ -1002,6 +1112,10 @@ def _check_input_token_limit(kwargs: Mapping[str, Any]) -> int | None:
     boundary = _check_input_token_limit_fast(kwargs)
     if boundary is None:
         return None
+    if not _is_tokenizer_enabled():
+        # With local BPE disabled, retain only the O(n) body and 4.5M-char
+        # guards.  Provider-reported arithmetic is the exact fallback.
+        return None
     chars, max_input = boundary
     toks = _estimate_input_tokens(kwargs, chars)
     if toks > max_input:
@@ -1016,6 +1130,8 @@ async def _async_check_input_token_limit(kwargs: Mapping[str, Any]) -> int | Non
     """Async variant that runs boundary-zone BPE tokenization on a dedicated 1-thread executor."""
     boundary = _check_input_token_limit_fast(kwargs)
     if boundary is None:
+        return None
+    if not _is_tokenizer_enabled():
         return None
     chars, max_input = boundary
     toks = _get_cached_token_est(kwargs, chars)
@@ -1137,6 +1253,33 @@ def _sanitize_tools_in_container(
         container.pop("tools", None)
         container.pop("tool_choice", None)
     return True
+
+
+def _sanitize_anthropic_params(container: dict[str, Any]) -> bool:
+    """Remove Tencent-incompatible Anthropic fields without touching valid tools."""
+    changed = False
+    if "output_config" in container:
+        container.pop("output_config", None)
+        changed = True
+    tools = container.get("tools")
+    if isinstance(tools, list):
+        kept = [
+            tool
+            for tool in tools
+            if not (
+                isinstance(tool, Mapping)
+                and tool.get("type") in (None, "")
+                and tool.get("name") in (None, "")
+            )
+        ]
+        if len(kept) != len(tools):
+            if kept:
+                container["tools"] = kept
+            else:
+                container.pop("tools", None)
+                container.pop("tool_choice", None)
+            changed = True
+    return changed
 
 
 
@@ -1943,6 +2086,8 @@ class TencentMaaSAdapter(CustomLogger):
 
         if sanitize_outbound_tools and _sanitize_tools_in_container(modified, keep_web_search=keep_web_search):
             changed = True
+        if is_maas and is_anthropic_call and _sanitize_anthropic_params(modified):
+            changed = True
 
         if is_sol and _strip_web_search_preview(modified):
             changed = True
@@ -1956,6 +2101,8 @@ class TencentMaaSAdapter(CustomLogger):
             if (is_maas or is_domestic) and _strip_unsupported_params(opt_copy, _DOMESTIC_UNSUPPORTED_PARAMS):
                 opt_changed = True
             if sanitize_outbound_tools and _sanitize_tools_in_container(opt_copy, keep_web_search=keep_web_search):
+                opt_changed = True
+            if is_maas and is_anthropic_call and _sanitize_anthropic_params(opt_copy):
                 opt_changed = True
             if is_sol and _strip_web_search_preview(opt_copy):
                 opt_changed = True
