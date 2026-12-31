@@ -262,8 +262,8 @@ class TestFJDEnterprisePerfRedlines(unittest.IsolatedAsyncioTestCase):
             clamped, _ = await tma._async_clamp_dynamic_output_headroom(dict(req), req)
             self.assertFalse(clamped)
 
-        # Redline D: Real DeepSeek BPE tokenizer (runs in GitHub Actions CI & prod runtime container)
-        with patch.dict(os.environ, {"TOKENIZERS_PARALLELISM": "false"}):
+        # Redline D: Real DeepSeek BPE tokenizer (runs in GitHub Actions CI & prod runtime container when opt-in)
+        with patch.dict(os.environ, {"TOKENIZERS_PARALLELISM": "false", "TENCENT_MAAS_USE_LOCAL_TOKENIZER": "true"}):
             tok = tma._get_deepseek_tokenizer()
             if tok is None:
                 self.skipTest("tokenizers package or deepseek_tokenizer.json unavailable in minimal env")
